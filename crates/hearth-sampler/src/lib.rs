@@ -91,35 +91,71 @@ fn apply_top_p(probs: &mut [f32], p: f32) {
     }
 }
 
-fn apply_min_p(logits: &mut [f32], min_p: f32) {
+/// Min-P: keep the tokens whose probability is at least `min_p` times the
+/// probability of the best token.
+///
+/// Runs on **probabilities**, after the softmax. Thresholding raw logits with
+/// `max_logit * min_p` (the old form) compares two different scales, and it
+/// fails catastrophically whenever the winning logit is zero or negative: the
+/// threshold lands *above* the maximum, every token is pruned, the softmax is
+/// all `-inf` so it produces NaNs, and the sampler falls through to id 0. On
+/// the Ternary Bonsai 2.5 pack id 0 is `!`, which is how a 27B reply turned
+/// into a wall of exclamation marks as soon as one turn's top logit dipped
+/// below zero.
+fn apply_min_p(probs: &mut [f32], min_p: f32) {
     if min_p <= 0.0 || min_p >= 1.0 {
         return;
     }
-    let max_val = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let threshold = max_val * min_p;
-    for v in logits.iter_mut() {
-        if *v < threshold {
-            *v = f32::NEG_INFINITY;
+    // `f32::max` ignores NaN, so a NaN probability cannot win here.
+    let max_prob = probs.iter().copied().fold(0.0f32, f32::max);
+    if max_prob <= 0.0 {
+        return;
+    }
+    let threshold = max_prob * min_p;
+    for p in probs.iter_mut() {
+        if *p < threshold {
+            *p = 0.0;
         }
     }
 }
 
-fn apply_typical_p(logits: &mut [f32], typical_p: f32) {
+/// Typical-P: keep the tokens whose surprisal (`-ln p`) sits closest to the
+/// distribution's entropy, until they hold `typical_p` of the mass.
+///
+/// Runs on **probabilities**, after the softmax. The old form thresholded
+/// logits whose surprisal measurement only makes sense as `-p * ln p`, and its
+/// `-entropy * typical_p` cutoff was negative for every real entropy, so it
+/// removed every token with a positive probability. Enabling the slider
+/// erased the distribution.
+fn apply_typical_p(probs: &mut [f32], typical_p: f32) {
     if typical_p <= 0.0 || typical_p >= 1.0 {
         return;
     }
-    // Typical-p: keep tokens whose entropy contribution is below threshold
-    // Uses the negative log-probability as the "surprisal" measure
-    let entropy: f32 = logits
+    let entropy: f32 = probs
         .iter()
         .filter(|&&p| p > 0.0)
         .map(|&p| -p * p.ln())
         .sum();
-    let threshold = -entropy * typical_p;
-    for v in logits.iter_mut() {
-        if *v > 0.0 && -*v * v.ln() > threshold {
-            *v = f32::NEG_INFINITY;
+    // Rank by distance from the entropy: |H + ln p| is the standard form.
+    let mut ranked: Vec<(usize, f32)> = probs
+        .iter()
+        .enumerate()
+        .filter(|(_, &p)| p > 0.0)
+        .map(|(i, &p)| (i, (entropy + p.ln()).abs()))
+        .collect();
+    ranked.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut cum = 0.0f32;
+    let mut cutoff = ranked.len();
+    for (rank, &(i, _)) in ranked.iter().enumerate() {
+        cum += probs[i];
+        if cum >= typical_p {
+            cutoff = rank + 1;
+            break;
         }
+    }
+    for &(i, _) in &ranked[cutoff..] {
+        probs[i] = 0.0;
     }
 }
 
@@ -148,11 +184,11 @@ fn sample_from_distribution(probs: &[f32]) -> u32 {
 /// 1. Repetition penalty (on logits)
 /// 2. Temperature scaling (on logits)
 /// 3. Top-K filtering (on logits)
-/// 4. Top-P filtering (on logits)
-/// 5. Min-P filtering (on logits)
-/// 6. Typical-P filtering (on logits)
-/// 7. Softmax → probabilities
-/// 8. Sample from distribution
+/// 4. Softmax → probabilities
+/// 5. Top-P filtering (on probabilities)
+/// 6. Min-P filtering (on probabilities)
+/// 7. Typical-P filtering (on probabilities)
+/// 8. Renormalize and sample
 pub fn sample(logits: &mut [f32], config: &SamplerConfig, past_tokens: &[u32]) -> u32 {
     // Seed RNG if a non-zero seed is provided
     if config.seed != 0 {
@@ -181,21 +217,19 @@ pub fn sample(logits: &mut [f32], config: &SamplerConfig, past_tokens: &[u32]) -
     // 4. Top-K on logits (before softmax — filters low-logit tokens to -inf)
     apply_top_k(logits, config.top_k);
 
-    // 5. Min-P on logits
-    apply_min_p(logits, config.min_p);
-
-    // 6. Softmax → probabilities
+    // 5. Softmax → probabilities
     softmax(logits);
 
-    // 7. Top-P nucleus filtering (must run on probabilities that sum to 1)
+    // 6. Top-P nucleus filtering (must run on probabilities that sum to 1)
     apply_top_p(logits, config.top_p);
 
-    // 8. Typical-P (on probabilities)
+    // 7. Min-P and Typical-P, also on probabilities
+    apply_min_p(logits, config.min_p);
     if config.typical_p > 0.0 {
         apply_typical_p(logits, config.typical_p);
     }
 
-    // 9. Re-normalize after any filtering that zeroed tokens
+    // 8. Re-normalize after any filtering that zeroed tokens
     let sum: f32 = logits.iter().sum();
     if sum > 0.0 {
         for v in logits.iter_mut() {
@@ -203,7 +237,7 @@ pub fn sample(logits: &mut [f32], config: &SamplerConfig, past_tokens: &[u32]) -
         }
     }
 
-    // 10. Sample
+    // 9. Sample
     sample_from_distribution(logits)
 }
 
@@ -257,6 +291,62 @@ mod tests {
         };
         let token = sample(&mut logits, &config, &[0]);
         assert!(token < 3);
+    }
+
+    /// Regression: min-p used to threshold *logits* against `max_logit *
+    /// min_p`. With every logit at or below zero, that threshold is larger
+    /// than the maximum, so every token was pruned, the softmax produced NaNs
+    /// and the sampler returned id 0 -- `!` in the Ternary Bonsai 2.5 vocab,
+    /// which is what the 27B emitted turn after turn once its top logit went
+    /// negative.
+    #[test]
+    fn negative_logits_keep_the_best_token() {
+        let config = SamplerConfig {
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.05,
+            typical_p: 0.0,
+            repeat_pen: 1.0,
+            seed: 0,
+        };
+        let mut logits = vec![-12.0, -0.5, -13.0, -9.0];
+        assert_eq!(
+            sample(&mut logits, &config, &[]),
+            1,
+            "a negative top logit must not empty the distribution"
+        );
+    }
+
+    #[test]
+    fn min_p_filters_probabilities_not_logits() {
+        let mut probs = vec![0.9, 0.05, 0.04, 0.01];
+        apply_min_p(&mut probs, 0.1);
+        assert_eq!(probs, vec![0.9, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn min_p_never_empties_a_flat_distribution() {
+        // Every probability is below the cutoff except the maximum, and the
+        // maximum survives however small it is.
+        let mut probs = vec![0.001, 0.0005, 0.0002];
+        apply_min_p(&mut probs, 0.99);
+        assert!(probs[0] > 0.0, "the best token must always survive min-p");
+    }
+
+    /// Regression: the old typical-p cutoff (`-entropy * typical_p`) was
+    /// negative for every real entropy, so it zeroed every token and the
+    /// sampler returned id 0.
+    #[test]
+    fn typical_p_keeps_the_typical_nucleus() {
+        let mut probs = vec![0.4, 0.3, 0.2, 0.1];
+        apply_typical_p(&mut probs, 0.5);
+        let kept = probs.iter().filter(|p| **p > 0.0).count();
+        assert!(kept > 0, "typical-p must never erase the distribution");
+        assert!(kept < 4, "typical-p must actually filter");
+        // The two tokens nearest the entropy (0.3 then 0.2) are the nucleus.
+        assert!(probs[1] > 0.0 && probs[2] > 0.0);
+        assert_eq!(probs[3], 0.0);
     }
 
     #[test]

@@ -5,6 +5,19 @@ one installer or archive per platform (Windows zip + MSI, Linux tarball, macOS
 `.app`) and publishes them with `SHA256SUMS`. `0.x` means the CLI flags and the
 HTTP API can still move between minor versions.
 
+## [Unreleased]
+
+### Fixed
+
+- **Multi-turn chat no longer collapses into `!!!!!!!!`.** `hearth-sampler`'s min-p
+  compared logits against `max_logit * min_p`; when the winning logit was zero or
+  negative that threshold sat above the maximum, pruning every token, so the softmax
+  produced NaNs and the sampler returned id 0 (which is `!` in the Ternary Bonsai 2.5
+  vocabulary) for the rest of the turn. Min-p and typical-p now run on probabilities
+  after the softmax, where min-p always keeps the best token and typical-p keeps the
+  tokens nearest the distribution's entropy. Four regression tests cover the empty-
+  distribution cases.
+
 ## [0.3.0] - 2026-11-26
 
 Prefill throughput, a portability pass, and a web UI cleanup. Every new vector

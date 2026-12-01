@@ -3,6 +3,44 @@
 ## System
 AMD Ryzen 7 8840HS (8C/16T), Radeon 780M iGPU (12 CU RDNA3), 16 GB DDR5, Windows 11. Hearth: 8 workers dense (`physical`), 10 for hybrid `Q2_0`/`PQ2_0`, 12 for hybrid `PTQ1_0` — see the two entries below for why they differ. Ref: llama.cpp-prism.
 
+### Multi-turn replies collapsed into `!!!!!!!!` — min-p was thresholding logits (2026-12-01)
+
+**Trigger.** The operator's screenshot of the shipped 0.3.0 install: `Ternary-Bonsai-2.5-27B-PTQ1_0`,
+third turn of a chat, the reply is a wall of `!` (and the browser keeps streaming them). Turns 1
+and 2 were coherent, so it read like "the model gets confused after a few exchanges".
+
+The `!` is **id 0** of that vocabulary, and it was not the model. `hearth-sampler`'s min-p was:
+
+    let threshold = max_logit * min_p;      // on *logits*, before the softmax
+    ... if *v < threshold { *v = f32::NEG_INFINITY }
+
+That compares a logit with a fraction of a logit. When the winning logit is zero or negative the
+threshold lands **above** the maximum (`-0.5 * 0.05 = -0.025 > -0.5`), so every token is pruned,
+the softmax's `max` is `-inf`, every value becomes `-inf - -inf` = **NaN**, the renormalising sum
+fails its `> 0.0` guard, and `sample_from_distribution` falls through both its `r < cum` and its
+`p > best_prob` tests to `best_id = 0`. From then on the turn is id 0 forever, and the next turn
+inherits a context full of `!`.
+
+**Why only that model, only sometimes.** `min_p` is 0 until a model declares one; the 2.5 27B's
+GGUF declares `temp=1.0 top_p=0.95 top_k=20 min_p=0.05`, the UI seeds the slider from it, and the
+sampler therefore runs min-p on every token. A well-calibrated small model keeps its top logit
+positive and never reaches the broken branch; a 1-bit ternary 27B on a long multi-turn prompt does
+not, which is why the failure looked conversational instead of per-model.
+
+**Fix, in `hearth-sampler`.** Min-p and typical-p now run where their thresholds mean something —
+on **probabilities, after the softmax**: min-p keeps `p >= max_p * min_p`, which always keeps at
+least the best token; typical-p ranks by `|H + ln p|` and keeps until it holds `typical_p` of the
+mass. Typical-p had the same class of bug (`threshold = -entropy * typical_p` is negative for every
+real entropy, so it zeroed **everything** whenever the slider was moved off 0) and is fixed in the
+same commit. Order is now repetition → temperature → top-k → softmax → top-p → min-p → typical-p →
+renormalise → sample, matching llama.cpp.
+
+**Verified.** Four new unit tests in `hearth-sampler` (`negative_logits_keep_the_best_token`, `min_p_filters_probabilities_not_logits`, `min_p_never_empties_a_flat_distribution`, `typical_p_keeps_the_typical_nucleus`); 9/9 pass. The release build replays the operator's three-turn conversation on the same pack at the
+model's own sampling defaults (temp 1.0, min-p 0.05) and answers all three turns. `cargo fmt
+--check`, `clippy --workspace --all-targets -D warnings` and `cargo build --release` are clean. The
+six-model `--temp 0` benchmark is unchanged within this box's noise (48.9 / 26.4 / 21.5 / 11.0 /
+12.6 / 6.25 tok/s), as expected: greedy returns before any filter.
+
 ### Every pack audited for inference: 16 clean, one greeting quirk, two dead 2-27B artefacts (2026-11-26)
 
 **Trigger.** The operator's screenshot: `Bonsai-1.7B-Q1_0` answering both "Hello :)" and "How are
