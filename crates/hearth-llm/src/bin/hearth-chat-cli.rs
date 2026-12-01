@@ -553,7 +553,11 @@ fn main() {
                     if !clean.is_empty() {
                         print!("{}", clean);
                         io::stdout().flush().ok();
-                        reply.push_str(&token);
+                        // History keeps what was shown, not the raw token: the
+                        // raw one still carries the  thinking tags (and the
+                        // reasoning, when it is hidden), which would then be
+                        // replayed to the model as part of the assistant turn.
+                        reply.push_str(&clean);
                     }
                 }
                 EngineOutput::Done(stats) => {

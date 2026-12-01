@@ -226,49 +226,10 @@ impl KVCache {
         self.current_len = 0;
     }
 
-    pub fn truncate_left(&mut self, keep: usize) {
-        if self.current_len <= keep {
-            return;
-        }
-        let shift = self.current_len - keep;
-        match self.storage {
-            KVStorage::F32 => {
-                for head in 0..self.n_kv_heads {
-                    let base = head * self.head_dim * self.max_seq_len;
-                    for dst_pos in 0..keep {
-                        let src_pos = dst_pos + shift;
-                        if src_pos < self.current_len {
-                            let dst_off = base + dst_pos * self.head_dim;
-                            let src_off = base + src_pos * self.head_dim;
-                            self.k
-                                .copy_within(src_off..src_off + self.head_dim, dst_off);
-                            self.v
-                                .copy_within(src_off..src_off + self.head_dim, dst_off);
-                        }
-                    }
-                }
-            }
-            KVStorage::Q8_0 => {
-                let blocks_per_pos = self.head_dim.div_ceil(Q8_0_BLOCK_SIZE);
-                let bytes_per_pos = blocks_per_pos * Q8_0_BLOCK_BYTES;
-                for head in 0..self.n_kv_heads {
-                    let base = self.q8_position_offset(head, 0);
-                    for dst_pos in 0..keep {
-                        let src_pos = dst_pos + shift;
-                        if src_pos < self.current_len {
-                            let dst_off = base + dst_pos * bytes_per_pos;
-                            let src_off = base + src_pos * bytes_per_pos;
-                            self.k_q8
-                                .copy_within(src_off..src_off + bytes_per_pos, dst_off);
-                            self.v_q8
-                                .copy_within(src_off..src_off + bytes_per_pos, dst_off);
-                        }
-                    }
-                }
-            }
-        }
-        self.current_len = keep;
-    }
+    // There is deliberately no `truncate_left`: entries are addressed by
+    // absolute position, so compacting the cache would renumber every slot the
+    // attention kernel reads while the decode loop keeps counting positions.
+    // Generation stops at the window instead (see `kv_budget`).
 }
 
 fn quantize_q8_0_block(values: &[f32], dst: &mut [u8]) {

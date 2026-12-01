@@ -57,6 +57,19 @@ pub fn ctx_cap(
     model_declared.min(env_ctx_cap().unwrap_or(default_cap))
 }
 
+/// How many prompt tokens fit in a window that must also hold the reply.
+///
+/// The prompt is rebuilt from the whole history every turn, so staying inside
+/// the window means dropping the oldest tokens — the recent exchange is what
+/// the model needs. Reserving room for the reply keeps a long conversation
+/// answerable instead of filling the cache to the last slot and having nowhere
+/// to put the first generated token. Half the window is never given away, so a
+/// huge "max reply tokens" setting cannot reduce the prompt to one sentence.
+pub fn prompt_token_budget(ctx_limit: usize, max_new_tokens: usize) -> usize {
+    let reply_room = max_new_tokens.min(ctx_limit / 2);
+    ctx_limit.saturating_sub(reply_room).max(1)
+}
+
 /// `HEARTH_CTX_CAP`, when set to a positive integer.
 fn env_ctx_cap() -> Option<usize> {
     std::env::var("HEARTH_CTX_CAP")
@@ -128,6 +141,18 @@ mod tests {
     fn absurdly_expensive_kv_is_floored() {
         assert_eq!(kv_bytes_per_token(64, 32, 1024), 16 << 20); // 16 MiB per token
         assert_eq!(ctx_cap(1 << 20, 64, 32, 1024, None), MIN_CTX);
+    }
+
+    /// The prompt leaves room for the reply it asked for.
+    #[test]
+    fn the_prompt_leaves_room_for_the_reply() {
+        assert_eq!(prompt_token_budget(4096, 512), 3584);
+        // A reply budget as large as the window still keeps half for the prompt.
+        assert_eq!(prompt_token_budget(4096, 4096), 2048);
+        // No reply budget, no reservation.
+        assert_eq!(prompt_token_budget(512, 0), 512);
+        // Never zero: one token is still a prompt.
+        assert_eq!(prompt_token_budget(1, 512), 1);
     }
 
     #[test]

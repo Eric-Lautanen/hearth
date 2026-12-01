@@ -1,10 +1,24 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use hearth_core::SamplerConfig;
 use rand::{rngs::SmallRng, Rng, SeedableRng};
 
 thread_local! {
     static RNG: RefCell<SmallRng> = RefCell::new(SmallRng::from_os_rng());
+    /// The seed currently applied to `RNG`, so a seed is applied once instead
+    /// of before every draw.
+    static SEEDED_WITH: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Forget the seed applied to this thread's RNG.
+///
+/// Call once at the start of a generation. The sampler seeds the RNG when it
+/// sees a seed it has not applied yet, so with a fixed seed each generation
+/// replays the same stream from its first draw — whereas reseeding on every
+/// token reset the stream before drawing, which made every token use the same
+/// random number and locked generation onto one quantile.
+pub fn reset_seed() {
+    SEEDED_WITH.with(|s| s.set(None));
 }
 
 fn softmax(logits: &mut [f32]) {
@@ -53,8 +67,12 @@ fn apply_top_k(logits: &mut [f32], k: usize) {
         return;
     }
     let mut indexed: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-    // Safety: k < logits.len() is guaranteed by the guard above
-    let (_, threshold, _) = indexed.select_nth_unstable_by(k, |(_, a), (_, b)| {
+    // Safety: 1 <= k < logits.len() is guaranteed by the guard above.
+    // Index k - 1 holds the k-th largest value once partitioned, so pruning
+    // everything strictly below it keeps exactly k tokens (ties keep a few
+    // more, as usual). Selecting index k kept k + 1: top_k = 1 still left a
+    // second token to draw from.
+    let (_, threshold, _) = indexed.select_nth_unstable_by(k - 1, |(_, a), (_, b)| {
         b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
     });
     let threshold_val = threshold.1;
@@ -190,11 +208,13 @@ fn sample_from_distribution(probs: &[f32]) -> u32 {
 /// 7. Typical-P filtering (on probabilities)
 /// 8. Renormalize and sample
 pub fn sample(logits: &mut [f32], config: &SamplerConfig, past_tokens: &[u32]) -> u32 {
-    // Seed RNG if a non-zero seed is provided
-    if config.seed != 0 {
+    // Apply a non-zero seed once, not once per token: reseeding before every
+    // draw threw away the draws already made in this generation.
+    if config.seed != 0 && SEEDED_WITH.with(|s| s.get()) != Some(config.seed) {
         RNG.with(|rng| {
             *rng.borrow_mut() = SmallRng::seed_from_u64(config.seed);
         });
+        SEEDED_WITH.with(|s| s.set(Some(config.seed)));
     }
 
     // 1. Repetition penalty (on logits)
@@ -358,8 +378,42 @@ mod tests {
             seed: 42,
             ..Default::default()
         };
+        // Each generation starts its own stream, so the first draw of two
+        // generations with the same seed is the same token.
+        reset_seed();
         let a = sample(&mut logits_a, &config, &[]);
+        reset_seed();
         let b = sample(&mut logits_b, &config, &[]);
         assert_eq!(a, b, "Same seed should produce same token");
+    }
+
+    /// Regression: a fixed seed was applied before every draw, so each token
+    /// sampled the same uniform and generation locked onto one quantile.
+    #[test]
+    fn a_seed_advances_the_stream_between_tokens() {
+        let config = SamplerConfig {
+            temperature: 1.0,
+            top_k: 4,
+            top_p: 1.0,
+            min_p: 0.0,
+            typical_p: 0.0,
+            repeat_pen: 1.0,
+            seed: 42,
+        };
+        reset_seed();
+        let draws: Vec<u32> = (0..64)
+            .map(|_| sample(&mut [0.0, 0.0, 0.0, 0.0], &config, &[]))
+            .collect();
+        let distinct: std::collections::HashSet<&u32> = draws.iter().collect();
+        assert!(distinct.len() > 1, "seeded draws froze: {:?}", draws);
+    }
+
+    /// top_k = 1 means "the best token only"; the old boundary kept two.
+    #[test]
+    fn top_k_one_keeps_a_single_token() {
+        let mut logits = vec![3.0, 2.0, 1.0, 0.0];
+        apply_top_k(&mut logits, 1);
+        assert_eq!(logits.iter().filter(|v| v.is_finite()).count(), 1);
+        assert!(logits[0].is_finite(), "the best token must survive");
     }
 }

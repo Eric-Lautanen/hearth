@@ -17,6 +17,20 @@ HTTP API can still move between minor versions.
   after the softmax, where min-p always keeps the best token and typical-p keeps the
   tokens nearest the distribution's entropy. Four regression tests cover the empty-
   distribution cases.
+- **Generation stops at the context window instead of corrupting the KV cache.** Past the window
+  the decode loops folded each cache down to 64 entries and kept writing at absolute positions,
+  which mixed stale keys into attention and could index past the last head on dense models (whose
+  prompt was not clamped to the allocated `max_seq_len`). The prompt now keeps room for the reply
+  and decode stops cleanly when the window is full.
+- **Top-k no longer keeps k + 1 tokens**, and **a fixed seed no longer reseeds the RNG before every
+  token** (which made every draw use the same uniform).
+- **The interactive CLI records the visible reply in history**, not the raw token, so hidden
+  reasoning markers no longer go back to the model on the next turn. The reasoning filter also
+  handles a token that opens and closes a block in one piece.
+- **Models whose chat template has no reasoning markers stream again** — the service held the whole
+  answer back until the stream ended.
+- **UI**: removed a dead duplicate `fmtBytes`; the download button in the empty-state hero no longer
+  triggers the model-chip handler; switching models clears the stale reasoning drawer.
 
 ## [0.3.0] - 2026-11-26
 

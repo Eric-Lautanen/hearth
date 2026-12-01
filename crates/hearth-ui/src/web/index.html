@@ -873,8 +873,6 @@ function toast(msg, kind) {
   toastTimer = setTimeout(() => { t.className = ""; }, 3500);
 }
 
-// (fmtBytes is defined once, next to loadPayload)
-
 // Crisp inline brand mark (no emoji): used for the hero and AI avatars.
 const FLAME_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c1 4-2.5 5.5-2.5 9a2.5 2.5 0 0 0 5 .5C15.5 9 14 7.5 14 7.5c2.5 1.5 4.5 4.2 4.5 7.7A6.5 6.5 0 0 1 12 21.7a6.5 6.5 0 0 1-6.5-6.5C5.5 9.5 10 6 12 2Z"/></svg>';
 const USER_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg>';
@@ -942,11 +940,6 @@ function kernelSummary(k) {
   }
   if (k.cpu) parts.push("cpu " + k.cpu);
   return parts.join(" · ") || "?";
-}
-
-function fmtBytes(n) {
-  if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(1) + " GiB";
-  return Math.round(n / (1024 * 1024)) + " MiB";
 }
 
 function loadPayload(path) {
@@ -1067,7 +1060,9 @@ function heroEl() {
         '<div><button class="chip" id="heroDl">Open model downloads</button></div>'
       : "") +
     (S.models.length ? modelChipsHtml() : "");
-  div.querySelectorAll(".chip").forEach(ch => {
+  // Only the model chips carry a path; the "open downloads" button shares the
+  // .chip styling and must not be treated as a model choice.
+  div.querySelectorAll(".chip[data-path]").forEach(ch => {
     ch.addEventListener("click", () => {
       modelSelect.value = ch.dataset.path;
       onModelSelected();
@@ -1302,6 +1297,7 @@ async function loadModel(path, auto) {
     S.loaded = j.model || { name: path, arch: "?" };
     S.history = [];
     S.streaming = "";
+    S.streamingReason = "";
     // Re-seed the whole generation panel from this model's own metadata.
     applyModelDefaults(S.loaded);
     setStatus(S.loaded.name + " · " + S.loaded.arch, "on");

@@ -2730,11 +2730,21 @@ impl LlamaModel {
         if input_ids.is_empty() {
             return Err("Empty prompt after tokenization".to_string());
         }
-        if let Some(max_ctx) = max_context_len {
-            if input_ids.len() > max_ctx {
-                input_ids.drain(..input_ids.len() - max_ctx);
-            }
+        // The window this request runs in: the caller's context setting, bounded
+        // by the KV cache the model actually allocated. The prompt is cut from
+        // the front (oldest first) to leave room for the reply, and decode stops
+        // at the window: `pos` is the KV slot index, so a token past the window
+        // has nowhere to be written.
+        let window = self.config.max_seq_len as usize;
+        let ctx_limit = match max_context_len {
+            Some(n) if n > 0 => n.min(window),
+            _ => window,
+        };
+        let prompt_budget = kv_budget::prompt_token_budget(ctx_limit, max_new_tokens);
+        if input_ids.len() > prompt_budget {
+            input_ids.drain(..input_ids.len() - prompt_budget);
         }
+        hearth_sampler::reset_seed();
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -2892,10 +2902,12 @@ impl LlamaModel {
 
             let pos = input_ids.len() + generated;
 
-            if pos >= self.config.max_seq_len as usize {
-                for c in caches.iter_mut() {
-                    c.truncate_left(64);
-                }
+            // Window full: stop cleanly with the text produced so far. Folding
+            // the cache (what this used to do) renumbers the slots the attention
+            // kernel reads while `pos` keeps counting absolute positions, so the
+            // next token was attended against stale entries.
+            if pos >= ctx_limit {
+                break;
             }
 
             let cpu_t0 = std::time::Instant::now();

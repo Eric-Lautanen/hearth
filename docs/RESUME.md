@@ -1,37 +1,36 @@
 # Hearth — next session
 
-> **Session 2026-12-01, in one paragraph.** The operator reported the shipped 0.3.0 build of
-> `Ternary-Bonsai-2.5-27B-PTQ1_0` answering the third turn of a chat with a wall of `!`. That is
-> id **0** of the vocabulary, and the cause was in `hearth-sampler`, not the model: min-p
-> thresholded **logits** against `max_logit * min_p`. With a top logit at or below zero that
-> threshold is larger than the maximum, every token is pruned, the softmax is all `-inf` and
-> produces NaNs, and the sampler falls through to id 0 — for the rest of the turn, poisoning the
-> next turn's context. Min-p and typical-p now run on **probabilities after the softmax** (min-p
-> keeps `p >= max_p * min_p`, so the best token always survives; typical-p ranks by `|H + ln p|`),
-> matching llama.cpp. Typical-p had the same class of bug (`-entropy * typical_p` is negative, so
-> it erased every token whenever enabled). Four regression tests, nine passing; the operator's
-> three-turn conversation replays clean on the same pack at its own sampling defaults; the six
-> dense models are unchanged at `--temp 0` (greedy returns before any filter), 48.9 / 26.4 / 21.5 /
-> 11.0 / 12.6 / 6.25 tok/s. Detail: `docs/BUG_TRACKER.md`, newest entry first.
->
-> Earlier: the 0.3.0 release, the AVX2 rotate+quantize path, the 16-pack inference audit and the
-> 2-27B chat-frame finding are all in `docs/BUG_TRACKER.md`.
+> **Session 2026-12-01, in one paragraph.** Two passes. First the operator's `!` report: the shipped
+> 0.3.0 install of `Ternary-Bonsai-2.5-27B-PTQ1_0` answered the third turn of a chat with a wall of
+> `!` (id **0** of the vocabulary). The cause was `hearth-sampler`'s min-p thresholding **logits**
+> against `max_logit * min_p`: with a top logit at or below zero that threshold is larger than the
+> maximum, every token is pruned, the softmax is all `-inf` and produces NaN, and the sampler falls
+> through to id 0 for the rest of the turn — poisoning the next turn's context. Min-p and typical-p
+> now run on **probabilities after the softmax** (min-p keeps `p >= max_p * min_p`, so the best token
+> always survives; typical-p ranks by `|H + ln p|`), matching llama.cpp. Then the operator asked for
+> an obvious-bug sweep over "backend and ui": seven defects fixed — context overflow folding the KV
+> cache while positions kept counting (and an unclamped prompt that could index past the last head),
+> `apply_top_k` keeping k + 1, a seed reseeding the RNG before every token, `ThinkFilter` losing the
+> answer after an inline closer, the interactive CLI replaying hidden reasoning into history, the
+> service buffering a whole answer when the template carries no reasoning markers, and three UI
+> slips (duplicate `fmtBytes`, the hero download button wired as a model chip, a stale reasoning
+> drawer after a model switch). Detail: `docs/BUG_TRACKER.md`, newest entry first.
 
 ## Baseline to compare against (2026-12-01, this box, 50 tokens, temp 0, prompt-raw "Hello")
 
-| model | tok/s |
-| --- | --- |
-| Bonsai-1.7B-Q1_0 | 48.88 |
-| Ternary-Bonsai-1.7B-Q2_0 | 26.41 |
-| Bonsai-4B-Q1_0 | 21.45 |
-| Ternary-Bonsai-4B-Q2_0 | 10.99 |
-| Bonsai-8B-Q1_0 | 12.55 |
-| Ternary-Bonsai-8B-Q2_0 | 6.25 |
+| model | before the sweep | after the sweep |
+| --- | --- | --- |
+| Bonsai-1.7B-Q1_0 | 41.29 | 47.53 |
+| Ternary-Bonsai-1.7B-Q2_0 | 24.22 | 23.49 |
+| Bonsai-4B-Q1_0 | 22.71 | 22.66 |
+| Ternary-Bonsai-4B-Q2_0 | 10.41 | 11.00 |
+| Bonsai-8B-Q1_0 | 12.33 | 12.32 |
+| Ternary-Bonsai-8B-Q2_0 | 5.94 | 5.64 |
 
-Single runs, one model at a time, warm page cache. The box moves ±10–18% between sessions (the
-4B Q1_0 read 24.4 in the 2026-11-26 table and 21.45 here with no code change anywhere near it), so
-treat these as today's shape and use a **paired** A/B (`HEARTH_QUANT_SCALAR=1`) for any claim.
-The hybrid packs (2B/4B/9B `PTQ1_0`/`PQ2_0`, both 27B series) were not re-run this session.
+Single runs, one model at a time, same binary pair (release build of the parent commit, then of the
+sweep). The box moves ±10–18% between sessions (the 1.7B Q1_0 read 48.9 in the earlier profile and
+41.3 in this one's "before"), so only a **paired** A/B from one binary is worth quoting. The hybrid
+packs (2B/4B/9B `PTQ1_0`/`PQ2_0`, both 27B series) were not re-run this session.
 
 ## Do these first
 
@@ -39,24 +38,31 @@ The hybrid packs (2B/4B/9B `PTQ1_0`/`PQ2_0`, both 27B series) were not re-run th
    the ten hybrid rows still carry 2026-11-26 numbers (2B 25.3/25.1, 4B 12.0/11.2, 9B 6.7/6.3,
    27B 2.17/1.98, 2.5-27B 2.16/1.94/2.15). Sweep them with the paired protocol and put the result
    in `README.md` and `docs/BENCHMARKS.md`.
-2. **The GDN scan is the biggest remaining prefill lever**, still per-token (`qwen35.rs`
+2. **A real sliding window for long chats.** Generation now stops at the window; the next step is a
+   window that actually slides. It needs position re-basing (RoPE) on both paths *and* a decision
+   for the hybrid's gated-delta/conv state, which cannot be folded at all — so it is a design entry,
+   not a patch. Until then the UI's context slider is a hard ceiling, and a conversation that fills
+   it ends with a short reply rather than wrong one.
+3. **The GDN scan is the biggest remaining prefill lever**, still per-token (`qwen35.rs`
    `gdn_scan_heads`). A chunked scan (C = 64/128) is the fix; it changes numerics, so it needs an
    output-quality check rather than bit-identity. `PREFILL_CHUNK = 4` chunks weight passes only.
-3. **Embedding cache.** `forward_pair` de-quants and inverse-WHTs each embedding row per token and
+4. **Embedding cache.** `forward_pair` de-quants and inverse-WHTs each embedding row per token and
    the result is position-independent; a bounded 256-row cache ≈ 5 MB is a self-contained prefill
    win. Probe the `embed` timer first — it reads 32–818 us per token on the 27B.
-4. **Hybrid worker counts need a sweep at width 4.** The Q2_0/PQ2_0 "physical + physical/4" rule
+5. **Hybrid worker counts need a sweep at width 4.** The Q2_0/PQ2_0 "physical + physical/4" rule
    came from a width-2 measurement. Judge a count on its spread (`scripts/count-sweep.py`).
-5. **Tool calling is the next template gap.** The 2.5 template's `tools` branch parses but
+6. **Tool calling is the next template gap.** The 2.5 template's `tools` branch parses but
    `TemplateContext` has no `tools` field and no fixture exercises it. Add both, rendered by the
    reference engine, before wiring tools through the UI.
-6. **Refusal-or-load for foreign `qwen35` packs.** A ten-line pre-flight check (arch → required
+7. **Refusal-or-load for foreign `qwen35` packs.** A ten-line pre-flight check (arch → required
    tensors → Hadamard metadata) instead of `qwen35: missing blk.0.attn_qkv.weight`.
-7. **Drop or label the two dead 2-27B entries** in `crates/hearth-ui/src/downloads.rs`: they
+8. **Drop or label the two dead 2-27B entries** in `crates/hearth-ui/src/downloads.rs`: they
    cannot hold a chat frame (see the audit entry), so the downloader should not offer 12 GiB of
    them unlabelled.
-8. **Decide on MTP.** The `-mtp` files add a draft head Hearth cannot use yet. Keep them out of the
-   catalog or wire the head when speculative decoding lands.
+9. **The downloader still needs `curl` for every start**, even for the plain-`http://` path that the
+   hand-rolled client handles — the availability check runs before the transport is chosen. Decide
+   whether that is a deliberate gate (all catalog URLs are `https://`) or a bug to fix when the TLS
+   transport lands.
 
 ## Do not re-open (each of these is measured, with the number)
 
@@ -65,6 +71,16 @@ The hybrid packs (2B/4B/9B `PTQ1_0`/`PQ2_0`, both 27B series) were not re-run th
   threshold exceeds the maximum, every token is pruned, softmax produces NaN and the sampler
   returns id 0. Four tests in `hearth-sampler` pin the fixed contract; do not "simplify" the
   filters back onto logits to save the softmax pass.
+- **The KV cache is addressed by absolute position, so it cannot be compacted mid-stream.**
+  `write_kv(pos, ..)` writes slot `pos` and attention reads `0..current_len`; folding the entries
+  and continuing at the absolute position reads stale keys. `KVCache::truncate_left` was deleted
+  for that reason. A sliding window needs position re-basing (item 2 above), not another fold.
+- **The prompt is clamped to `min(request, max_seq_len)` with a reply reserve.**
+  `kv_budget::prompt_token_budget` keeps `max_new_tokens` (capped at half the window) for the
+  reply; without it a prompt that fills the window has no slot for its first generated token.
+- **Top-k selects index `k - 1`.** Index `k` is the k-th largest, so it keeps k + 1 tokens.
+- **A seed is applied once per generation.** Reseeding before every draw made every token use the
+  same uniform. The generation loops call `hearth_sampler::reset_seed()` first.
 - **The `kernel-baseline` guard is not advisory — it catches a real 5.7x.** The AVX2 quantize
   kernel declared `avx2` but converted scales with `half::from_f32`; `avx2` does not imply `f16c`,
   so the conversion was an out-of-line call at the `x86-64-v2` baseline. At `x86-64-v3` it is
@@ -140,7 +156,9 @@ The hybrid packs (2B/4B/9B `PTQ1_0`/`PQ2_0`, both 27B series) were not re-run th
 - **`p256.rs` is verification-only and variable-time by design**; TLS 1.3 here uses X25519.
 - **Warm up before timing.** A cold 27B run reads 605 ms/token prefill against 504 warm.
 - **Verify through the interface, not the summary**: drive the real API (`HEARTH_MODELS_DIR`,
-  `HEARTH_MODEL_CATALOG_JSON`, `--no-browser`, `HEARTH_NO_AUTO_SHUTDOWN=1`).
+  `HEARTH_MODEL_CATALOG_JSON`, `--no-browser`, `HEARTH_NO_AUTO_SHUTDOWN=1`). For the UI, the served
+  page's script can be syntax-checked without a browser: extract it between the `script` tags and
+  run `node --check`.
 - **`hearth-tls` is not a general-purpose TLS stack** — scope is "the downloader can reach
   `https://` with no dependencies"; unneeded features are refused, not ignored.
 - **MSI facts worth not re-learning**: a `File` installs into its component's directory;
@@ -166,6 +184,8 @@ The hybrid packs (2B/4B/9B `PTQ1_0`/`PQ2_0`, both 27B series) were not re-run th
 - **A filter that can empty a distribution is a bug even if it is off by default.** Both min-p and
   typical-p shipped that way; feed them a distribution whose maximum is below zero and check the
   sampler still returns the best token.
+- **Boundary tests are where the off-by-ones live.** `top_k = 1`, `max_new_tokens = 0`,
+  `ctx_limit = 1` — three of this session's defects were visible from a boundary alone.
 - **Gate with the toolchain CI uses, not the default.** Stable is 1.100.0; the box's default is
   1.99.1 and it does not report every lint 1.100 does.
   `cargo +1.100.0 clippy --workspace --all-targets -- -D warnings`, `cargo +1.100.0 fmt --all

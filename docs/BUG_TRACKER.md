@@ -3,6 +3,58 @@
 ## System
 AMD Ryzen 7 8840HS (8C/16T), Radeon 780M iGPU (12 CU RDNA3), 16 GB DDR5, Windows 11. Hearth: 8 workers dense (`physical`), 10 for hybrid `Q2_0`/`PQ2_0`, 12 for hybrid `PTQ1_0` — see the two entries below for why they differ. Ref: llama.cpp-prism.
 
+### Obvious-bug sweep: KV-window overflow, top-k off-by-one, seeded RNG, reasoning in history, UI duplicates (2026-12-01)
+
+**Trigger.** "Check over other stuff for obvious bugs and fix those up too. backend and ui." Seven
+findings, each fixed at its cause and covered by a test where a test can reach it.
+
+1. **Context overflow corrupted the KV cache (dense and hybrid).** At `pos >= ctx_limit` the decode
+   loops called `caches.truncate_left(64)` — which *keeps 64 entries*, not a 64-token window — and
+   then wrote the next token at its **absolute** position. The position doubles as the KV slot
+   index (`write_kv(pos, ..)`, attention over `0..current_len`), so after the fold the kernel read
+   64 recent keys plus stale ones, and the dense path could index past the last head's slice
+   (`offset == total`) because the prompt was clamped to the request's context but never to the
+   allocated `max_seq_len`. Reachable around 4096 tokens on every dense pack. Fix: `ctx_limit =
+   min(requested, max_seq_len)`, the prompt is cut from the front down to
+   `kv_budget::prompt_token_budget(ctx_limit, max_new_tokens)` (it keeps room for the reply and
+   never gives away half the window), and decode **stops** at the window. `KVCache::truncate_left`
+   is deleted: entries are addressed by absolute position, so compaction renumbers every slot the
+   kernel reads. Verified with `--max-context 24 --max-tokens 50` on 1.7B Q1_0: exactly 23 tokens
+   (1 prompt + 23 = 24), coherent, exit 0 — that run used to cross into the fold path.
+2. **`apply_top_k` kept k + 1 tokens.** `select_nth_unstable_by(k)` puts the *k-th largest* at
+   index k, so pruning strictly below it kept k + 1 (top_k = 1 still left a second candidate).
+   Now selects index `k - 1`; `top_k_one_keeps_a_single_token` pins it.
+3. **A fixed seed reseeded the RNG before every token.** Each draw therefore used the same uniform
+   and a seeded run locked onto one quantile. `sample` applies a seed once per generation
+   (`hearth_sampler::reset_seed()` is called at the start of each `generate_text`);
+   `a_seed_advances_the_stream_between_tokens` covers it, and per-generation reproducibility is
+   still tested (`test_seeded_reproducibility` resets between the two draws).
+4. **`ThinkFilter` dropped the answer after an inline closer.** A token carrying both markers
+   (`hi`, open, `why`, close, `there`) returned only the text before the opener, and everything
+   after the closer was classified as reasoning for the rest of the stream. The filter now walks
+   every marker in the token (`one_token_round_trip_keeps_the_answer`).
+5. **The interactive CLI replayed hidden reasoning into history.** `hearth-chat-cli` printed the
+   filtered token but pushed the raw one into the assistant turn, so a hidden reasoning block and
+   its markers went back to the model on the next turn — the same poisoning shape as the `!` bug.
+   History now holds the visible text.
+6. **The service buffered the whole answer when the prompt carried no reasoning markers.**
+   `StreamSplit` started in `Prologue` and emitted nothing until 64 KiB arrived or the stream ended,
+   so a ChatML template never streamed a token in the UI. Prologue now holds back only a possible
+   split-marker prefix (≤ 7 bytes) and streams the rest; text before an opener is answer rather
+   than silently dropped.
+7. **UI.** `fmtBytes` was declared twice (the first, GiB/MiB version was dead because the later
+   declaration wins) — now one function; the hero's "Open model downloads" button shared `.chip`
+   and was wired to the model-chip handler (`modelSelect.value = undefined`) — now `.chip[data-path]`;
+   `loadModel` cleared the streaming text but not the streaming reasoning, so a stale reasoning
+   drawer survived a model switch.
+
+**Verified.** `cargo fmt --check` clean, `clippy --workspace --all-targets -- -D warnings` clean,
+`cargo build --release` clean; tests one crate at a time — core 10, sampler 11, ui 18, llm green.
+`hearth-ui --no-browser` serves `/`, `/api/models`, `/api/downloads` and `/favicon.svg` (all 200),
+and the served `<script>` passes `node --check`. Six dense models, 50 tokens, temp 0, one at a time:
+before 41.3 / 24.2 / 22.7 / 10.4 / 12.3 / 5.9 tok/s, after 47.5 / 23.5 / 22.7 / 11.0 / 12.3 / 5.6
+— unchanged inside this box's noise (greedy returns before any filter).
+
 ### Multi-turn replies collapsed into `!!!!!!!!` — min-p was thresholding logits (2026-12-01)
 
 **Trigger.** The operator's screenshot of the shipped 0.3.0 install: `Ternary-Bonsai-2.5-27B-PTQ1_0`,

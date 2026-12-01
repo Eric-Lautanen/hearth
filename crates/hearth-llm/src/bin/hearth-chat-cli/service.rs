@@ -104,10 +104,10 @@ impl StreamSplit {
                 (out, String::new())
             }
             SplitState::Prologue => {
-                // Buffer until a marker is positively found (or the stream
-                // ends) since the opener/closer may straddle tokens.
                 self.tail.push_str(token);
                 if let Some(pos) = self.tail.find(THINK_OPEN) {
+                    // Text before the opener is answer, not reasoning.
+                    let before = self.tail[..pos].to_string();
                     let rest = self.tail[pos + THINK_OPEN.len()..].to_string();
                     self.tail.clear();
                     self.state = SplitState::Reasoning;
@@ -116,25 +116,32 @@ impl StreamSplit {
                         self.state = SplitState::Answer;
                         return (
                             rest[..cp].to_string(),
-                            rest[cp + THINK_CLOSE.len()..].to_string(),
+                            format!("{}{}", before, &rest[cp + THINK_CLOSE.len()..]),
                         );
                     }
-                    return (rest, String::new());
+                    return (rest, before);
                 }
                 if let Some(pos) = self.tail.find(THINK_CLOSE) {
                     // Pre-closed think block: empty reasoning, rest is answer.
+                    let before = self.tail[..pos].to_string();
                     let rest = self.tail[pos + THINK_CLOSE.len()..].to_string();
                     self.tail.clear();
                     self.state = SplitState::Answer;
-                    return (String::new(), rest);
+                    return (String::new(), format!("{}{}", before, rest));
                 }
-                if self.tail.len() > 64 * 1024 {
-                    // Degenerate stream with no markers: all of it is the answer.
-                    let out = std::mem::take(&mut self.tail);
-                    self.state = SplitState::Answer;
-                    return (String::new(), out);
+                // No marker yet. The prompt said there would be none, so this is
+                // the answer: hold back only a suffix that could be the start of
+                // a marker split across tokens. Buffering the whole stream here
+                // (the old behaviour) meant a model whose template carries no
+                // think markers streamed nothing at all until it finished.
+                let hold = self.partial_marker_len();
+                let emit_len = self.tail.len() - hold;
+                if emit_len == 0 {
+                    return (String::new(), String::new());
                 }
-                (String::new(), String::new())
+                let out = self.tail[..emit_len].to_string();
+                self.tail.drain(..emit_len);
+                (String::new(), out)
             }
         }
     }
@@ -145,6 +152,24 @@ impl StreamSplit {
         let max = (THINK_CLOSE.len() - 1).min(self.tail.len());
         for l in (1..=max).rev() {
             if self.tail.ends_with(&THINK_CLOSE[..l]) {
+                return l;
+            }
+        }
+        0
+    }
+
+    /// Length of the trailing suffix of `tail` that could be the start of
+    /// either marker, so it must be held until the next token decides.
+    fn partial_marker_len(&self) -> usize {
+        let longest = THINK_OPEN.len().max(THINK_CLOSE.len()) - 1;
+        let max = longest.min(self.tail.len());
+        for l in (1..=max).rev() {
+            // Markers are ASCII: a suffix starting mid-character cannot be one.
+            if !self.tail.is_char_boundary(self.tail.len() - l) {
+                continue;
+            }
+            let suffix = &self.tail[self.tail.len() - l..];
+            if THINK_OPEN.starts_with(suffix) || THINK_CLOSE.starts_with(suffix) {
                 return l;
             }
         }

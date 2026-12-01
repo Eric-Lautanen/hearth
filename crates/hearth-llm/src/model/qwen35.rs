@@ -2490,15 +2490,18 @@ impl Qwen35Core {
         }
 
         // Effective window for this request: the caller's context setting when
-        // present, otherwise the model's capped KV size.
+        // present, otherwise the model's capped KV size. The prompt is cut from
+        // the front (oldest first) to leave room for the reply, and decode stops
+        // at the window rather than writing past the KV cache.
         let ctx_limit = match max_context_len {
             Some(n) if n > 0 => n.min(self.max_seq),
             _ => self.max_seq,
         };
-        if input_ids.len() > ctx_limit {
-            let drop = input_ids.len() - ctx_limit;
-            input_ids.drain(..drop);
+        let prompt_budget = kv_budget::prompt_token_budget(ctx_limit, max_new_tokens);
+        if input_ids.len() > prompt_budget {
+            input_ids.drain(..input_ids.len() - prompt_budget);
         }
+        hearth_sampler::reset_seed();
 
         let mut caches = self.new_caches();
         let mut logits = vec![0.0f32; vocab];
@@ -2555,10 +2558,12 @@ impl Qwen35Core {
             }
 
             let pos = input_ids.len() + generated;
+            // Window full: stop cleanly. Shifting the KV cache leaves `pos`
+            // pointing past the entries that were folded, and the gated-delta
+            // layers keep a fixed-size recurrence that cannot be folded at all,
+            // so there is no consistent window to slide here.
             if pos >= ctx_limit {
-                for c in caches.kv.iter_mut() {
-                    c.truncate_left(64);
-                }
+                break;
             }
 
             let token = if greedy {
