@@ -27,7 +27,7 @@ downloader fills it) and the README. No admin rights needed anywhere.
 
 ### Windows — zip **and MSI**, both shipping
 
-- `hearth-vX.Y.Z-windows-x86_64.zip` (the current release: `v0.3.0`):
+- `hearth-vX.Y.Z-windows-x86_64.zip` (the current release: `v0.3.1`):
   `hearth-ui.exe`, `hearth-chat-cli.exe`,
   `models/README.txt`, `README.md`, both licenses. Unzip anywhere and
   double-click `hearth-ui.exe`.

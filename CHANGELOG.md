@@ -5,7 +5,7 @@ one installer or archive per platform (Windows zip + MSI, Linux tarball, macOS
 `.app`) and publishes them with `SHA256SUMS`. `0.x` means the CLI flags and the
 HTTP API can still move between minor versions.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-01
 
 ### Fixed
 
@@ -158,5 +158,6 @@ breakdown into `hearth-core`, `hearth-gguf`, `hearth-quant`, `hearth-tokenizer`,
 `hearth-sampler`, `hearth-llm`, `hearth-compute`, `hearth-diffusion` and
 `hearth-ui`.
 
+[0.3.1]: https://github.com/Eric-Lautanen/hearth/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Eric-Lautanen/hearth/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Eric-Lautanen/hearth/compare/v0.1.0...v0.2.0
