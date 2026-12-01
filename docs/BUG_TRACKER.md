@@ -3,6 +3,18 @@
 ## System
 AMD Ryzen 7 8840HS (8C/16T), Radeon 780M iGPU (12 CU RDNA3), 16 GB DDR5, Windows 11. Hearth: 8 workers dense (`physical`), 10 for hybrid `Q2_0`/`PQ2_0`, 12 for hybrid `PTQ1_0` — see the two entries below for why they differ. Ref: llama.cpp-prism.
 
+### Release v0.3.1 published (2026-12-01)
+
+Tagged `e4bb59f`: workspace 0.3.0 → 0.3.1 across all ten crates and `Cargo.lock`,
+`CHANGELOG.md` gained the `[0.3.1]` section (the min-p fix plus the obvious-bug sweep), and both
+`CFBundleVersion` keys in `resources/Info.plist` moved with it. `release` run `46571936399` built
+all five runners and published
+https://github.com/Eric-Lautanen/hearth/releases/tag/v0.3.1 with six artifacts plus `SHA256SUMS`
+(windows zip 3,222,359 B, windows msi 3,743,744 B, linux x86_64 2,877,149 B, linux aarch64
+2,681,603 B, macos x86_64 2,521,978 B, macos arm64 2,349,377 B). `CI` on the same commit is green.
+This is the first published build whose binary carries the sampler and context-window fixes, so
+it is the one to install when retesting the 27B chat.
+
 ### Obvious-bug sweep: KV-window overflow, top-k off-by-one, seeded RNG, reasoning in history, UI duplicates (2026-12-01)
 
 **Trigger.** "Check over other stuff for obvious bugs and fix those up too. backend and ui." Seven
