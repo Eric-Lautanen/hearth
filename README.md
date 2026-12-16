@@ -2,7 +2,7 @@
 
 # 🔥 Hearth
 
-**Pure-Rust LLM inference — from GGUF file to generated token, zero C dependencies.**
+**Pure-Rust LLM inference for ternary models — from GGUF file to generated token, zero C dependencies.**
 
 [![CI](https://github.com/Eric-Lautanen/hearth/actions/workflows/ci.yml/badge.svg)](https://github.com/Eric-Lautanen/hearth/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE-MIT)
@@ -23,6 +23,28 @@ i² = j² = k² = ijk = -1. They're used extensively in 3D computer graphics
 for rotation representation, avoiding gimbal lock...
 ```
 
+## What it runs
+
+**Hearth is built for ternary models.** The hand-tuned kernels are for the Ternary Bonsai
+line and its 1-bit / ternary siblings:
+
+- **Dense Bonsai** 1.7B / 4B / 8B in `Q1_0` (1-bit) and `Q2_0` (ternary 2-bit).
+- **Ternary Bonsai 2** 2B / 4B / 9B / 27B and **Ternary Bonsai 2.5** 27B — the hybrid
+  `qwen35` architecture (gated-delta-net recurrent layers, full attention every 4th layer),
+  in `PTQ1_0`, `PQ2_0` and (2.5) `Q2_0_G64`.
+- **Loyal 6GB** (`LoyalAI/loyal-6gb`) — a 27B `qwen35` in `TQ1_0` ternary blocks with a
+  Hadamard-rotated weight basis (`explicit-post` signs) and a `Q3_K` output head.
+
+**Other formats are already coded in**, so standard GGUF packs run on the same engine
+without a converter:
+
+- **Quant formats:** `Q4_0`/`Q4_1`, `Q5_0`/`Q5_1`, `Q8_0`, `Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`,
+  `F16`/`BF16`/`F32`.
+- **Architectures:** the dense Llama-family layout (Llama, Mistral/Mixtral, Gemma/Gemma 2,
+  Qwen2/Qwen3, Phi-3 and similar tensor naming) plus the hybrid `qwen35`.
+
+Those formats use the portable kernels; the SIMD work has gone into the ternary ones.
+
 ## Screenshots
 
 ![Hearth web chat](docs/screenshots/hearth-chat.png)
@@ -31,52 +53,53 @@ for rotation representation, avoiding gimbal lock...
 
 ## Performance
 
-17 packs on AMD Ryzen 7 8840HS (Zen 4, 8C/16T, DDR5), at `--temp 0
---max-tokens 50 --prompt "Hello" --prompt-raw`, idle machine, one model at a
-time, a warm-up run then two measured runs each — the mean is shown, all
-measured 2026-11-26. Every model runs at its shipped worker count (dense models
-one worker per physical core, the `qwen35` hybrids by their own rule). Single
-runs on this box vary ±5-10%, and the widest cell in this sweep was 18% (the 2B
-`PTQ1_0` read 27.8 and 22.8 in the same session). Later sessions have read the
-same unchanged paths 6-18% under these cells, so treat every absolute number as
-a snapshot of the session that measured it: only alternating same-session pairs
-carry information, and `HEARTH_QUANT_SCALAR=1` lets a before/after pair run from
-one binary. The spread is what `scripts/count-sweep.py` measures for you.
+18 packs on AMD Ryzen 7 8840HS (Zen 4, 8C/16T, DDR5), at `--temp 0 --max-tokens 50
+--prompt "Hello" --prompt-raw`, idle machine, one model at a time, a warm-up run then two
+measured runs each — the mean is shown (17 measured 2026-11-26, Loyal 6GB 2026-12-02).
+Every model runs at its shipped worker count (dense models one worker per physical core,
+the `qwen35` hybrids by their own rule). Single runs on this box vary ±5-10%, and the widest
+cell in the sweep was 18% (the 2B `PTQ1_0` read 27.8 and 22.8 in the same session). Later
+sessions have read the same unchanged paths 6-18% under these cells, so treat every absolute
+number as a snapshot of the session that measured it: only alternating same-session pairs
+carry information, and `HEARTH_QUANT_SCALAR=1` lets a before/after pair run from one binary.
+The spread is what `scripts/count-sweep.py` measures for you.
 
-| Size | Format               | d_model | Layers | tok/s   |
-| ---- | -------------------- | ------- | ------ | ------- |
-| 1.7B | Q1_0 (1-bit, 128-el) | 2048    | 28     | **48.1** |
-| 1.7B | Q2_0 (2-bit ternary) | 2048    | 28     | **27.1** |
-| 4B   | Q1_0 (1-bit, 128-el) | 2560    | 36     | **24.4** |
-| 4B   | Q2_0 (2-bit ternary) | 2560    | 36     | **11.7** |
-| 8B   | Q1_0 (1-bit, 128-el) | 4096    | 36     | **12.4** |
-| 8B   | Q2_0 (2-bit ternary) | 4096    | 36     | **6.2** |
-| 2B²  | PTQ1_0 (1-bit)       | —       | —      | **25.3** |
-| 2B²  | PQ2_0 (2-bit)        | —       | —      | **25.1** |
-| 4B²  | PTQ1_0 (1-bit)       | —       | —      | **12.0** |
-| 4B²  | PQ2_0 (2-bit)        | —       | —      | **11.2** |
-| 9B²  | PTQ1_0 (1-bit)       | —       | —      | **6.7** |
-| 9B²  | PQ2_0 (2-bit)        | —       | —      | **6.3** |
-| 27B² | PTQ1_0 (1-bit)       | —       | 64     | **2.2** |
-| 27B² | PQ2_0 (2-bit)        | —       | 64     | **2.0** |
-| 27B³ | PTQ1_0 (1-bit)       | —       | 64     | **2.2** |
-| 27B³ | PQ2_0 (2-bit)        | —       | 64     | **1.9** |
-| 27B³ | Q2_0 (2-bit, 64-el)  | —       | 64     | **2.0** |
+| Size | Format                    | d_model | Layers | tok/s   |
+| ---- | ------------------------- | ------- | ------ | ------- |
+| 1.7B | Q1_0 (1-bit, 128-el)      | 2048    | 28     | **48.1** |
+| 1.7B | Q2_0 (2-bit ternary)      | 2048    | 28     | **27.1** |
+| 4B   | Q1_0 (1-bit, 128-el)      | 2560    | 36     | **24.4** |
+| 4B   | Q2_0 (2-bit ternary)      | 2560    | 36     | **11.7** |
+| 8B   | Q1_0 (1-bit, 128-el)      | 4096    | 36     | **12.4** |
+| 8B   | Q2_0 (2-bit ternary)      | 4096    | 36     | **6.2** |
+| 2B²  | PTQ1_0 (1-bit)            | —       | —      | **25.3** |
+| 2B²  | PQ2_0 (2-bit)             | —       | —      | **25.1** |
+| 4B²  | PTQ1_0 (1-bit)            | —       | —      | **12.0** |
+| 4B²  | PQ2_0 (2-bit)             | —       | —      | **11.2** |
+| 9B²  | PTQ1_0 (1-bit)            | —       | —      | **6.7** |
+| 9B²  | PQ2_0 (2-bit)             | —       | —      | **6.3** |
+| 27B² | PTQ1_0 (1-bit)            | —       | 64     | **2.2** |
+| 27B² | PQ2_0 (2-bit)             | —       | 64     | **2.0** |
+| 27B³ | PTQ1_0 (1-bit)            | —       | 64     | **2.2** |
+| 27B³ | PQ2_0 (2-bit)             | —       | 64     | **1.9** |
+| 27B³ | Q2_0 (2-bit, 64-el)       | —       | 64     | **2.0** |
+| 27B⁴ | TQ1_0 (ternary, 256-el)   | 5120    | 64     | **2.1** |
 
-² = Ternary Bonsai 2 (`qwen35` hybrid). ³ = Ternary Bonsai 2.5, the agentic
-refresh of the same architecture: `PTQ1_0` matches the 2-series 27B to the
-rounding and `PQ2_0` is 2% under it. The 2.5 `Q2_0` pack is stock llama.cpp's
-`Q2_0` — 64 weights per 18-byte group, not the Prism fork's 128 per 34 — and runs
-its own kernel (`Q2_0_G64`), landing with `PQ2_0` at 2.0. On a 16 GB machine its
-7.6 GB of weights do not stay resident, so the first run after a cold read is much
-slower (1.1-1.5); the table quotes warm runs. The 27B runs at ~2 tok/s, so raise `--max-tokens`
-deliberately — the UI streams progress and reasoning live instead of buffering a
-reply. Raw data: [`docs/BUG_TRACKER.md`](docs/BUG_TRACKER.md).
+² = Ternary Bonsai 2 (`qwen35` hybrid). ³ = Ternary Bonsai 2.5, the agentic refresh of the
+same architecture: `PTQ1_0` matches the 2-series 27B to the rounding and `PQ2_0` is 2% under
+it. The 2.5 `Q2_0` pack is stock llama.cpp's `Q2_0` — 64 weights per 18-byte group, not the
+Prism fork's 128 per 34 — and runs its own kernel (`Q2_0_G64`), landing with `PQ2_0` at 2.0.
+⁴ = Loyal 6GB (`qwen35`, 64 trunk layers + 1 MTP block, not run): ~460–475 ms/token decode,
+warm paired prefill ~583 ms/token. On a 16 GB machine the 27B packs' weights do not stay
+resident, so the first run after a cold read is much slower (1.1-1.5); the table quotes warm
+runs. The 27B runs at ~2 tok/s, so raise `--max-tokens` deliberately — the UI streams
+progress and reasoning live instead of buffering a reply. Raw data:
+[`docs/BUG_TRACKER.md`](docs/BUG_TRACKER.md).
 
 ## Features
 
-- **Pure Rust, no C** — GGUF parser, BPE tokenizer, sampler, quant kernels, KV cache, thread pool. No CMake, no `libllama`.
-- **Hand-tuned SIMD** — Q1_0/Q2_0/Q8_0 dot products (AVX2 LUT + FMA, AVX-512 VNNI where it wins, per-kernel dispatch), SSE4.1 + scalar fallbacks.
+- **Pure Rust, no C** — GGUF parser, BPE tokenizer, Jinja chat templates, sampler, quant kernels, KV cache, thread pool. No CMake, no `libllama`.
+- **Hand-tuned ternary kernels** — Q1_0/Q1_0_G128, Q2_0, Q2_0_G64, PTQ1_0, PQ2_0 and TQ1_0 dot products (AVX2 LUT + FMA, AVX-512 VNNI where it wins, paired-token prefill kernels), Q8_0 dots, SSE4.1 + scalar fallbacks.
 - **Custom thread pool** — zero syscalls per dispatch, static L2-tiled partitioning, 5.93× scaling on 8 cores.
 - **Model-driven defaults** — each GGUF's `general.sampling.*` and `context_length` are honored; flags override per field.
 - **Web chat UI** — model dropdown, settings seeded from the model, live tok/s, collapsible `<think>` reasoning, **model downloader** (per-model progress, queued 1-by-1, resume), and closing the last tab shuts the server down.
@@ -84,15 +107,19 @@ reply. Raw data: [`docs/BUG_TRACKER.md`](docs/BUG_TRACKER.md).
 
 ## Quantization formats
 
-| Format           | Bits/elem | Block | Kernel              |
-| ---------------- | --------- | ----- | ------------------- |
-| Q1_0 / Q1_0_G128 | 1         | 128   | AVX2 LUT + FMA      |
-| Q2_0             | 2         | 128   | AVX2 LUT / VNNI     |
-| Q4_0 · Q4_1      | 4         | 32    | Portable (+ fusion) |
-| Q5_0 · Q5_1      | 5         | 32    | Portable            |
-| Q2_K · Q3_K · Q4_K · Q5_K · Q6_K | 2–6 | 256 | QK block dequant |
-| Q8_0             | 8         | 32    | Portable + fusion   |
-| F16 / F32        | —         | —     | matrixmultiply sgemm |
+| Format                            | Bits/elem | Block | Kernel                        |
+| --------------------------------- | --------- | ----- | ----------------------------- |
+| Q1_0 / Q1_0_G128                  | 1         | 128   | AVX2 LUT + FMA, AVX-512 VNNI  |
+| Q2_0 (Prism)                      | 2         | 128   | AVX2 LUT, AVX-512 VNNI        |
+| Q2_0_G64 (stock llama.cpp)        | 2         | 64    | AVX2 LUT                      |
+| PTQ1_0                            | 1         | 128   | AVX2 / AVX-512, paired prefill |
+| PQ2_0                             | 2         | 128   | shares Q2_0 kernels           |
+| TQ1_0                             | 1.7       | 256   | AVX2 + F16C, paired prefill   |
+| Q4_0 · Q4_1                       | 4         | 32    | Portable                      |
+| Q5_0 · Q5_1                       | 5         | 32    | Portable                      |
+| Q2_K · Q3_K · Q4_K · Q5_K · Q6_K  | 2–6       | 256   | QK block dequant              |
+| Q8_0                              | 8         | 32    | Portable + fusion             |
+| F16 / BF16 / F32                  | —         | —     | sgemm / f32                   |
 
 ## Install
 
@@ -118,8 +145,8 @@ processes it spawns no window either.
 **Prerequisites:** [Rust](https://rustup.rs) 1.88+ · an x86_64 CPU with AVX2 + FMA +
 F16C (the x86-64-v3 baseline this ships: Intel Haswell 2013+, AMD Zen 2017+). The
 SSE4.1/scalar fallbacks and the AVX-512 VNNI kernels are chosen by a runtime probe, so
-building with `RUSTFLAGS="-C target-cpu=x86-64"` runs on older parts instead
-· a Bonsai GGUF in the project `models/` folder — easiest via the web UI's
+building with `RUSTFLAGS="-C target-cpu=x86-64"` runs on older parts
+· a supported GGUF in the project `models/` folder — easiest via the web UI's
 download button (top-right), or manually from HuggingFace (`<repo>/resolve/main/<file>`):
 
 | File | Size | Repo |
@@ -141,6 +168,7 @@ download button (top-right), or manually from HuggingFace (`<repo>/resolve/main/
 | `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` | 5.6 GiB | [Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) |
 | `Ternary-Bonsai-2.5-27B-PQ2_0.gguf` | 6.8 GiB | [Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) |
 | `Ternary-Bonsai-2.5-27B-Q2_0.gguf` | 7.1 GiB | [Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) |
+| `loyal-6gb.gguf` | 5.7 GiB | [loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb) (manual download) |
 
 **Build** (first build takes 2–5 min; `lto=fat`, x86_64 baseline `x86-64-v3`;
 add `RUSTFLAGS="-C target-cpu=native"` for a max-perf local-only binary):
@@ -156,6 +184,7 @@ cargo build --release
 ```bash
 ./target/release/hearth-chat-cli models/Bonsai-1.7B-Q1_0.gguf --temp 0 --max-tokens 20 --prompt "Hello" --prompt-raw
 ./target/release/hearth-chat-cli models/Ternary-Bonsai-1.7B-Q2_0.gguf --max-tokens 256
+./target/release/hearth-chat-cli models/loyal-6gb.gguf --max-tokens 128 --prompt "What is 2+2?"
 cargo build --release -p hearth-ui && ./target/release/hearth-ui   # http://127.0.0.1:8899
 ```
 
