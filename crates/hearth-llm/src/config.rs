@@ -108,8 +108,18 @@ impl ModelConfig {
         let d_model = meta_u32_prefixed("embedding_length")
             .ok_or_else(|| "Missing embedding_length".to_string())?;
 
-        let n_layers =
+        let mut n_layers =
             meta_u32_prefixed("block_count").ok_or_else(|| "Missing block_count".to_string())?;
+        // Qwen3.5-family files may carry MTP (next-token-prediction) blocks after
+        // the trunk: `block_count` counts them, `nextn_predict_layers` says how
+        // many. The trunk is the rest, and that is what Hearth runs.
+        if arch == "qwen35" {
+            if let Some(nextn) = meta_u32_prefixed("nextn_predict_layers") {
+                if nextn > 0 && nextn < n_layers {
+                    n_layers -= nextn;
+                }
+            }
+        }
 
         let n_heads = meta_u32_prefixed("attention.head_count")
             .ok_or_else(|| "Missing head_count".to_string())?;
@@ -168,11 +178,11 @@ impl ModelConfig {
             // Prefer explicit metadata when present, else full_attention_interval
             // (recurrent = every layer NOT at a multiple of the interval).
             if let Some(arr) = gguf.meta_array("qwen35.attention.recurrent_layers") {
-                Some(
-                    arr.iter()
-                        .filter_map(|v| v.as_bool())
-                        .collect::<Vec<bool>>(),
-                )
+                let mut flags: Vec<bool> = arr.iter().filter_map(|v| v.as_bool()).collect();
+                // The metadata array can cover the MTP blocks too; only the
+                // trunk layers (0..n_layers) are run.
+                flags.truncate(n_layers as usize);
+                Some(flags)
             } else {
                 let interval = gguf
                     .meta_u32(&format!("{}.full_attention_interval", prefixes[0]))

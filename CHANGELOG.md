@@ -5,6 +5,23 @@ one installer or archive per platform (Windows zip + MSI, Linux tarball, macOS
 `.app`) and publishes them with `SHA256SUMS`. `0.x` means the CLI flags and the
 HTTP API can still move between minor versions.
 
+## [Unreleased]
+
+### Added
+
+- **Loyal 6GB (`LoyalAI/loyal-6gb`) support.** `TQ1_0` ternary blocks (256 elements, 54 bytes) are
+  now read, dequantized, and dotted with scalar, AVX2+F16C, and paired prefill kernels
+  (`hearth-quant/src/tq1_0.rs`), and dispatched from `qwen35`. `prism.hadamard.sign_mode =
+  explicit-post` (WHT then signs) is parsed alongside `explicit`/`identity`, an unfolded
+  `output.weight` is left unrotated, `nextn_predict_layers` MTP blocks are no longer counted as
+  layers, and Jinja `{% generation %}` blocks render natively.
+
+### Fixed
+
+- **`TQ1_0`/`TQ2_0` block geometry** (256 elements per block, 54/66 bytes — was 32/34) and the
+  **`Q2_K`/`Q3_K` dequantizers**, which now match the reference layouts; `Q3_K` also has a `q8_0`
+  dot for the output head.
+
 ## [0.3.1] - 2026-12-01
 
 ### Fixed

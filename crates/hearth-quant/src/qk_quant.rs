@@ -1,7 +1,11 @@
 use half::f16;
 
 /// Q2_K dequant: 256 elements → f32, super-block structure
-/// Block size: 84 bytes per 256 elements
+/// Block layout (84 bytes, reference ggml-common.h `block_q2_K`):
+///   scales[16]  at 0   4-bit scale (low nibble) + 4-bit min (high nibble)
+///   qs[64]      at 16  2-bit quants, 4 per byte (2-bit plane per 16-element group)
+///   d           at 80  fp16 super-block scale for scales
+///   dmin        at 82  fp16 super-block scale for mins
 pub fn dequantize_q2_k(data: &[u8], out: &mut [f32]) {
     const BLOCK_SIZE: usize = 256;
     const BLOCK_BYTES: usize = 84;
@@ -9,52 +13,37 @@ pub fn dequantize_q2_k(data: &[u8], out: &mut [f32]) {
     for b in 0..blocks {
         let bp = b * BLOCK_BYTES;
         let dp = b * BLOCK_SIZE;
-        // scales: 16 uint8 values, each encodes scale_low (lower 4 bits) and scale_high (upper 4 bits)
-        // dmin: 2 half-precision floats
-        let d = f16::from_le_bytes([data[bp], data[bp + 1]]).to_f32();
-        let dmin = f16::from_le_bytes([data[bp + 2], data[bp + 3]]).to_f32();
-        // 16 byte-aligned scales (low nibble = scale, high nibble = min)
-        let mut scales = [0u8; 16];
-        let sc_off = bp + 4;
-        scales.copy_from_slice(&data[sc_off..sc_off + 16]);
-        // 64 bytes of quantized data (4 bits each → 256 values)
-        let q_off = bp + 20;
-        for j in 0..64 {
-            let bv = data[q_off + j];
-            // Each byte encodes 2 values
-            let idx0 = j * 4;
-            let idx1 = j * 4 + 1;
-            let idx2 = j * 4 + 2;
-            let idx3 = j * 4 + 3;
-            // Scale index for each position
-            let si0 = idx0 / 16;
-            let si1 = idx1 / 16;
-            let si2 = idx2 / 16;
-            let si3 = idx3 / 16;
-            let dl0 = d * (scales[si0] & 0xF) as f32;
-            let ml0 = dmin * (scales[si0] >> 4) as f32;
-            let dl1 = d * (scales[si1] & 0xF) as f32;
-            let ml1 = dmin * (scales[si1] >> 4) as f32;
-            let dl2 = d * (scales[si2] & 0xF) as f32;
-            let ml2 = dmin * (scales[si2] >> 4) as f32;
-            let dl3 = d * (scales[si3] & 0xF) as f32;
-            let ml3 = dmin * (scales[si3] >> 4) as f32;
-            let v0 = (bv & 0x03) as f32;
-            let v1 = ((bv >> 2) & 0x03) as f32;
-            let v2 = ((bv >> 4) & 0x03) as f32;
-            let v3 = ((bv >> 6) & 0x03) as f32;
-            let off = dp + j * 4;
-            if off < out.len() {
-                out[off] = v0 * dl0 - ml0;
-            }
-            if off + 1 < out.len() {
-                out[off + 1] = v1 * dl1 - ml1;
-            }
-            if off + 2 < out.len() {
-                out[off + 2] = v2 * dl2 - ml2;
-            }
-            if off + 3 < out.len() {
-                out[off + 3] = v3 * dl3 - ml3;
+        let d = f16::from_le_bytes([data[bp + 80], data[bp + 81]]).to_f32();
+        let dmin = f16::from_le_bytes([data[bp + 82], data[bp + 83]]).to_f32();
+        let scales = &data[bp..bp + 16];
+        let qs = &data[bp + 16..bp + 80];
+        let mut is = 0usize;
+        for half in 0..2 {
+            let mut shift = 0u32;
+            for j in 0..4 {
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0xF) as f32;
+                let ml = dmin * (sc >> 4) as f32;
+                for l in 0..16 {
+                    let idx = dp + half * 128 + j * 32 + l;
+                    if idx < out.len() {
+                        let q = (qs[half * 32 + l] >> shift) & 3;
+                        out[idx] = dl * q as f32 - ml;
+                    }
+                }
+                let sc = scales[is];
+                is += 1;
+                let dl = d * (sc & 0xF) as f32;
+                let ml = dmin * (sc >> 4) as f32;
+                for l in 0..16 {
+                    let idx = dp + half * 128 + j * 32 + 16 + l;
+                    if idx < out.len() {
+                        let q = (qs[half * 32 + 16 + l] >> shift) & 3;
+                        out[idx] = dl * q as f32 - ml;
+                    }
+                }
+                shift += 2;
             }
         }
     }
@@ -175,45 +164,206 @@ pub fn dot_q6_k_f32(row: &[u8], vec: &[f32], n: usize) -> f32 {
     sum
 }
 
+/// Unpack the 12 packed scale bytes of a Q3_K block into 16 signed 6-bit
+/// scales, mirroring the reference's 32-bit shuffle (`dequantize_row_q3_K`).
+fn unpack_q3_k_scales(raw: &[u8]) -> [i8; 16] {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+    let word = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+    let mut aux = [word(0), word(4), word(8), 0u32];
+    let tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    aux[3] = ((aux[1] >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+    aux[0] = (aux[0] & KMASK2) | ((tmp & KMASK1) << 4);
+    aux[1] = (aux[1] & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+    let mut out = [0i8; 16];
+    for (i, w) in aux.iter().enumerate() {
+        let bytes = w.to_le_bytes();
+        for k in 0..4 {
+            out[i * 4 + k] = bytes[k] as i8;
+        }
+    }
+    out
+}
+
+/// Q3_K block layout (110 bytes, reference `block_q3_K`):
+///   hmask[32]  at 0   high bit of each 3-bit quant (bit per 16-element group)
+///   qs[64]     at 32  low 2 bits, 2-bit plane per 16-element group
+///   scales[12] at 96  packed 6-bit scales (16 of them)
+///   d          at 108 fp16 super-block scale
+///
+/// Decode the 256 signed 3-bit quants (in [-4, 3]) into `q` and return `d`.
+fn decode_q3_k_block(block: &[u8], q: &mut [i16; 256]) -> f32 {
+    let hmask = &block[..32];
+    let qs = &block[32..96];
+    let d_all = f16::from_le_bytes([block[108], block[109]]).to_f32();
+    let mut m: u8 = 1;
+    // hmask stays on the same 32 bytes across both 128-element halves; the bit
+    // `m` walks 1,2,4,8 then 16,32,64,128. Only qs advances by 32 per half.
+    for half in 0..2 {
+        let mut shift = 0u32;
+        for j in 0..4 {
+            for l in 0..16 {
+                let qi = half * 32 + l;
+                let high = if hmask[l] & m != 0 { 0 } else { 4 };
+                q[half * 128 + j * 32 + l] = (((qs[qi] >> shift) & 3) as i16) - high;
+            }
+            for l in 0..16 {
+                let qi = half * 32 + 16 + l;
+                let high = if hmask[16 + l] & m != 0 { 0 } else { 4 };
+                q[half * 128 + j * 32 + 16 + l] = (((qs[qi] >> shift) & 3) as i16) - high;
+            }
+            shift += 2;
+            m <<= 1;
+        }
+    }
+    d_all
+}
+
 /// Q3_K dequant: 256 elements → f32
 /// Block size: 110 bytes per 256 elements
 pub fn dequantize_q3_k(data: &[u8], out: &mut [f32]) {
     const BLOCK_SIZE: usize = 256;
     const BLOCK_BYTES: usize = 110;
     let blocks = data.len() / BLOCK_BYTES;
+    let mut q = [0i16; BLOCK_SIZE];
     for b in 0..blocks {
         let bp = b * BLOCK_BYTES;
         let dp = b * BLOCK_SIZE;
-        let d = f16::from_le_bytes([data[bp], data[bp + 1]]).to_f32();
-        // 16 scales as uint8
-        let mut scales = [0u8; 16];
-        for i in 0..16 {
-            scales[i] = data[bp + 2 + i];
-        }
-        // High bit mask (32 bytes)
-        let hm_off = bp + 18;
-        // Q3_K: 3-bit values packed as 2-bit low (64 bytes) + 1-bit high (32 bytes)
-        let ql_off = bp + 50;
-        for j in 0..64 {
-            let ql = data[ql_off + j];
-            let qh = data[hm_off + j / 2];
-            for k in 0..4 {
-                let idx = j * 4 + k;
-                if dp + idx >= out.len() {
-                    break;
-                }
-                let si = idx / 16;
-                let shift = k * 2;
-                let lv = (ql >> shift) & 0x03;
-                let hv = (qh >> (if k < 2 { k * 4 + 2 } else { (k - 2) * 4 })) & 0x01;
-                let mut v = (lv as i32) | ((hv as i32) << 2);
-                // Sign-extend from 3 bits
-                if v & 0x04 != 0 {
-                    v |= !0x07;
-                }
-                let dl = d * (scales[si] as f32);
-                out[dp + idx] = (v as f32) * dl;
+        let block = &data[bp..bp + BLOCK_BYTES];
+        let d_all = decode_q3_k_block(block, &mut q);
+        let scales = unpack_q3_k_scales(&block[96..108]);
+        for i in 0..BLOCK_SIZE {
+            if dp + i >= out.len() {
+                break;
             }
+            let dl = d_all * (scales[i / 16] as f32 - 32.0);
+            out[dp + i] = dl * q[i] as f32;
         }
+    }
+}
+
+/// Dot product of one Q3_K row with a Q8_0-quantized activation vector.
+///
+/// # Safety
+/// w_ptr valid for n/256*110 bytes, a_ptr valid for n/32*34 bytes.
+pub unsafe fn dot_q3_k_q8_0_ptr(w_ptr: *const u8, a_ptr: *const u8, n: usize) -> f32 {
+    const BLOCK_BYTES: usize = 110;
+    let blocks = n / 256;
+    let mut q = [0i16; 256];
+    let mut sum = 0.0f32;
+    for b in 0..blocks {
+        let bo = b * BLOCK_BYTES;
+        let block = std::slice::from_raw_parts(w_ptr.add(bo), BLOCK_BYTES);
+        let d_all = decode_q3_k_block(block, &mut q);
+        let scales = unpack_q3_k_scales(&block[96..108]);
+        let mut block_sum = 0.0f32;
+        for s in 0..8 {
+            let a_off = (b * 8 + s) * 34;
+            let a_scale = f16::from_le_bytes([*a_ptr.add(a_off), *a_ptr.add(a_off + 1)]).to_f32();
+            let a = std::slice::from_raw_parts(a_ptr.add(a_off + 2), 32);
+            let mut p0 = 0i32;
+            let mut p1 = 0i32;
+            for i in 0..16 {
+                p0 += i32::from(q[s * 32 + i]) * i32::from(a[i] as i8);
+                p1 += i32::from(q[s * 32 + 16 + i]) * i32::from(a[16 + i] as i8);
+            }
+            let sc0 = d_all * (scales[s * 2] as f32 - 32.0);
+            let sc1 = d_all * (scales[s * 2 + 1] as f32 - 32.0);
+            block_sum += ((p0 as f32) * sc0 + (p1 as f32) * sc1) * a_scale;
+        }
+        sum += block_sum;
+    }
+    sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use half::f16;
+
+    /// Q2_K: with unit scales and zero mins, the 2-bit plane index `j` of each
+    /// 16-element group must land on element `half*128 + j*32 + h2*16 + l`.
+    #[test]
+    fn q2_k_places_each_two_bit_plane_in_reference_order() {
+        let mut block = [0u8; 84];
+        // scales: low nibble = 1 (scale), high nibble = 0 (min)
+        for s in block.iter_mut().take(16) {
+            *s = 0x01;
+        }
+        // qs = 0b11_10_01_00: plane 0 -> 0, plane 1 -> 1, plane 2 -> 2, plane 3 -> 3
+        for q in block.iter_mut().skip(16).take(64) {
+            *q = 0xE4;
+        }
+        block[80..82].copy_from_slice(&f16::from_f32(1.0).to_bits().to_le_bytes());
+        block[82..84].copy_from_slice(&f16::from_f32(0.0).to_bits().to_le_bytes());
+        let mut out = [0.0f32; 256];
+        dequantize_q2_k(&block, &mut out);
+        for (idx, &v) in out.iter().enumerate() {
+            let rem = idx % 128;
+            let j = rem / 32;
+            assert_eq!(v, j as f32, "element {idx}");
+        }
+    }
+
+    /// Build a Q3_K block from explicit scales (0..63, stored biased by 32) and
+    /// deterministic quants, using the reference packing.
+    fn build_q3_k_block(seed: u32, scales: &[u8; 16], d: f32) -> [u8; 110] {
+        let mut block = [0u8; 110];
+        let mut s = seed;
+        let mut next = || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 16) as u8
+        };
+        for j in 0..16usize {
+            let l = scales[j];
+            if j < 8 {
+                block[96 + j] = l & 0xF;
+            } else {
+                block[96 + j - 8] |= (l & 0xF) << 4;
+            }
+            block[96 + 8 + (j % 4)] |= ((l >> 4) & 3) << (2 * (j / 4));
+        }
+        for b in block.iter_mut().take(96) {
+            *b = next();
+        }
+        block[108..110].copy_from_slice(&f16::from_f32(d).to_bits().to_le_bytes());
+        block
+    }
+
+    /// The Q3_K x Q8_0 dot must agree with dequantizing the row and dotting
+    /// against the dequantized activation.
+    #[test]
+    fn q3_k_dot_matches_dequantized_reference() {
+        let scales: [u8; 16] = [
+            33, 34, 35, 36, 30, 31, 32, 37, 38, 40, 28, 29, 27, 26, 25, 41,
+        ];
+        let b0 = build_q3_k_block(0x1234_5678, &scales, 0.03125);
+        let b1 = build_q3_k_block(0x9abc_def0, &scales, 0.0625);
+        let mut w = Vec::new();
+        w.extend_from_slice(&b0);
+        w.extend_from_slice(&b1);
+        let n = 512;
+        let mut row = vec![0.0f32; n];
+        dequantize_q3_k(&w, &mut row);
+
+        // Activation x and its Q8_0 dequantization.
+        let mut s = 42u32;
+        let x: Vec<f32> = (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((s >> 8) as f32 / 8_388_608.0) - 1.0
+            })
+            .collect();
+        let mut q8 = Vec::new();
+        crate::quantize_q8_0(&x, &mut q8);
+        let mut x_hat = vec![0.0f32; n];
+        crate::q8_0::dequantize(&q8, &mut x_hat);
+        let reference: f32 = row.iter().zip(x_hat.iter()).map(|(a, b)| a * b).sum();
+        let got = unsafe { dot_q3_k_q8_0_ptr(w.as_ptr(), q8.as_ptr(), n) };
+        assert!(
+            (got - reference).abs() <= reference.abs() * 1e-4 + 1e-3,
+            "dot {got} vs reference {reference}"
+        );
     }
 }

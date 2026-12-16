@@ -3,6 +3,49 @@
 ## System
 AMD Ryzen 7 8840HS (8C/16T), Radeon 780M iGPU (12 CU RDNA3), 16 GB DDR5, Windows 11. Hearth: 8 workers dense (`physical`), 10 for hybrid `Q2_0`/`PQ2_0`, 12 for hybrid `PTQ1_0` — see the two entries below for why they differ. Ref: llama.cpp-prism.
 
+### Loyal 6GB (LoyalAI/loyal-6gb, TQ1_0 `qwen35` 27B) inference (2026-12-02)
+
+**Trigger.** Operator asked for `LoyalAI/loyal-6gb` (a 6.16 GB `qwen35` 27B pack, mostly `TQ1_0`
+ternary weights in a Hadamard-rotated basis) to run in hearth. The pack exposed six gaps; all are
+fixed and covered by tests where a test can reach them.
+
+1. **`TQ1_0` block geometry was wrong in the GGUF reader.** `ggml.rs` treated `TQ1_0`/`TQ2_0` as
+   32-element blocks (34 bytes), so load failed with "file stores 6.75 bytes per 32-element block".
+   Reference geometry is 256 elements / 54 bytes (`TQ1_0`) and 256 / 66 (`TQ2_0`).
+2. **No `TQ1_0` kernel.** Added `crates/hearth-quant/src/tq1_0.rs`: scalar dequant (element order
+   r<160 → `qs[r%32]` trit `r/32`; r<240 → `qs[32+(r-160)%16]` trit `(r-160)/16`; else
+   `qh[(r-240)%4]` trit `(r-240)/4`; trit `q=(b*3^n)&0xFF; xi=(q*3)>>8; w=xi-1`), scalar
+   `dot_tq1_0_q8_0_ptr`, AVX2+F16C `dot_tq1_0_q8_0_avx2` (decodes the 256 weights into `[i16; 256]`
+   then 8 sub-block `madd` dots, bit-identical to scalar), paired `dot_tq1_0_q8_0x2_ptr`/`_avx2`
+   for prefill weight reuse. Wired into `hearth-quant` dispatch and `qwen35` `q8_dot`/`mm`/
+   `mm_batched`. Unit tests: trit round-trip, dequant order, AVX2 == scalar bit-identical, paired
+   == two singles.
+3. **`Q2_K`/`Q3_K` dequant were wrong.** Rewrote `dequantize_q2_k` (scales[16]@0, qs[64]@16,
+   d@80, dmin@82; 2-bit plane per 16-element group across two 128-element halves) and
+   `dequantize_q3_k` (hmask[32]@0 fixed across both halves, qs[64]@32, scales[12]@96 unpacked via
+   the 32-bit `KMASK1/KMASK2` shuffle with `-32` bias, d@108) to the reference layouts; added
+   `dot_q3_k_q8_0_ptr` for `output.weight` (Q3_K) on the 27B. Tests pin plane order and dot vs
+   dequantized reference.
+4. **`explicit-post` Hadamard sign mode.** Loyal's `prism.hadamard.sign_mode = explicit-post` folds
+   `W_f = W·H·D` (WHT first, then signs) — the old `explicit` mode was signs then WHT. `qwen35.rs`
+   now parses `explicit`/`explicit-post`/`identity` (errors otherwise) and routes every
+   rotate/unrotate through `hadamard_fold`/`hadamard_unfold`. Its `output.weight` is **not**
+   folded (`had_output = false`), so the head matmul no longer hardcodes rotation; tied output
+   stays folded.
+5. **MTP layer counted as a real layer.** `qwen35.nextn_predict_layers = 1` made the 65-block pack
+   load 65 layers. `config.rs` now subtracts `nextn_predict_layers` (65 → 64) and truncates the
+   `recurrent_layers` flags to `n_layers`.
+6. **Jinja `{% generation %}` blocks were unsupported** — the tokenizer fell back to a synthetic
+   template. `jinja.rs` now treats `{% generation %}`…`{% endgeneration %}` as a no-op wrapper
+   (body spliced in), so Loyal's template renders natively.
+
+**Result.** Chat-templated "What is 2+2? Answer in one sentence." → "2+2 equals 4." Decode
+~460–475 ms/token (2.1–2.2 tok/s) on this box, in line with the other 27B packs; warm prefill
+~583 ms/token paired vs ~950 unpaired (`PREFILL_CHUNK = 4` helps on TQ1_0 because the 54-byte block
+is smaller than the PTQ1_0 tile). UI `/api/models` lists `loyal-6gb.gguf` (6,163,839,520 B).
+Model lives at `models/loyal-6gb.gguf` (gitignored), SHA-256
+`fd6c4ab8bad7bd626b70c14fe139818b2501c54ced96130672afc01aed8ec079` (matches the model card).
+
 ### Release v0.3.1 published (2026-12-01)
 
 Tagged `e4bb59f`: workspace 0.3.0 → 0.3.1 across all ten crates and `Cargo.lock`,

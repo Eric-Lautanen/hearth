@@ -628,6 +628,8 @@ fn q8_dot(dtype: GgmlDType) -> Result<crate::pool::DotFn, String> {
         GgmlDType::PQ2_0 | GgmlDType::Q2_0 => hearth_quant::dot_q2_0_q8_0_ptr,
         GgmlDType::Q2_0G64 => hearth_quant::dot_q2_0_g64_q8_0_ptr,
         GgmlDType::Q1_0 | GgmlDType::Q10G128 => hearth_quant::dot_q1_0g128_q8_0_ptr,
+        GgmlDType::TQ1_0 => hearth_quant::dot_tq1_0_q8_0_ptr,
+        GgmlDType::Q3K => hearth_quant::dot_q3_k_q8_0_ptr,
         GgmlDType::Q8_0 => hearth_quant::dot_q8_0_q8_0_ptr,
         other => {
             return Err(format!(
@@ -651,6 +653,13 @@ pub struct Qwen35Core {
 
     had_block_size: usize,
     had_signs: HashMap<usize, Vec<f32>>,
+    /// `prism.hadamard.sign_mode = "explicit-post"`: the stored weights are
+    /// folded as `W_f = W·H·D`, so the activation fold is the transform first
+    /// and the sign pass second (the opposite order from `"explicit"`).
+    had_signs_after: bool,
+    /// Whether the LM head weight itself is folded. Loyal 6GB ships a plain
+    /// (unfolded) `output.weight`, so the head matmul must not rotate its input.
+    had_output: bool,
     had_embed_inverse: bool,
     // Diagnostic kill-switches, cached at load (see the accessors below).
     kill_had: bool,
@@ -774,8 +783,23 @@ impl Qwen35Core {
         let had_tied_output = gguf
             .meta_bool("prism.hadamard.tied_output")
             .unwrap_or(false);
+        let sign_mode = gguf
+            .meta_str("prism.hadamard.sign_mode")
+            .unwrap_or("explicit");
+        let had_signs_after = match sign_mode {
+            "explicit" => false,
+            "explicit-post" => true,
+            "identity" => false,
+            other => {
+                return Err(format!(
+                    "qwen35: unsupported prism.hadamard.sign_mode {}",
+                    other
+                ))
+            }
+        };
         let mut had_signs: HashMap<usize, Vec<f32>> = HashMap::new();
         let mut had_embed_inverse = false;
+        let mut had_output = had_block_size > 0;
         if had_block_size > 0 {
             if had_version != 1 && had_version != 2 {
                 return Err(format!(
@@ -822,6 +846,15 @@ impl Qwen35Core {
             // Inverse (latent) embedding table.
             if let Some(inv) = gguf.meta_array("prism.hadamard.inverse_weight_names") {
                 had_embed_inverse = inv.iter().any(|v| v.as_str() == Some("token_embd.weight"));
+            }
+            // The head is folded only when the file says so: either the tied
+            // latent table is the head, or `output.weight` is listed among the
+            // folded weights. A file that names its folded weights and leaves
+            // the head out (Loyal 6GB) has a plain head.
+            if !had_tied_output {
+                if let Some(names) = gguf.meta_array("prism.hadamard.weight_names") {
+                    had_output = names.iter().any(|v| v.as_str() == Some("output.weight"));
+                }
             }
         }
 
@@ -1045,6 +1078,8 @@ impl Qwen35Core {
             output_norm,
             had_block_size,
             had_signs,
+            had_signs_after,
+            had_output,
             had_embed_inverse,
             kill_had: std::env::var_os("HEARTH_Q35_NOHAD").is_some(),
             kill_ffn: std::env::var_os("HEARTH_Q35_NOFFN").is_some(),
@@ -1097,6 +1132,28 @@ impl Qwen35Core {
 
     fn signs_for(&self, width: usize) -> Option<&[f32]> {
         self.had_signs.get(&width).map(|v| v.as_slice())
+    }
+
+    /// Fold an activation row the way the stored weights were folded.
+    /// `"explicit"`: signs then WHT (`R = D·H`); `"explicit-post"`: WHT then
+    /// signs (`W_f = W·H·D`, so `W·x = W_f·(D·H·x)`).
+    fn hadamard_fold(&self, x: &mut [f32], width: usize) {
+        let signs = self.signs_for(width);
+        if self.had_signs_after {
+            hadamard_unrotate(x, signs, self.had_block_size);
+        } else {
+            hadamard_rotate(x, signs, self.had_block_size);
+        }
+    }
+
+    /// Inverse of [`Self::hadamard_fold`], for a latent embedding table.
+    fn hadamard_unfold(&self, x: &mut [f32], width: usize) {
+        let signs = self.signs_for(width);
+        if self.had_signs_after {
+            hadamard_rotate(x, signs, self.had_block_size);
+        } else {
+            hadamard_unrotate(x, signs, self.had_block_size);
+        }
     }
 
     // Diagnostic kill-switches (HEARTH_Q35_NOHAD / NOFFN / NOHADMM / NOEMBINV /
@@ -1194,7 +1251,7 @@ impl Qwen35Core {
             }
             let tmp_slice: &mut [f32] = &mut tmp[..x.len()];
             tmp_slice.copy_from_slice(x);
-            hadamard_rotate(tmp_slice, self.signs_for(n_cols), self.had_block_size);
+            self.hadamard_fold(tmp_slice, n_cols);
             tmp_slice
         } else {
             x
@@ -1210,6 +1267,8 @@ impl Qwen35Core {
             GgmlDType::PQ2_0 | GgmlDType::Q2_0 => hearth_quant::dot_q2_0_q8_0_ptr,
             GgmlDType::Q2_0G64 => hearth_quant::dot_q2_0_g64_q8_0_ptr,
             GgmlDType::Q1_0 | GgmlDType::Q10G128 => hearth_quant::dot_q1_0g128_q8_0_ptr,
+            GgmlDType::TQ1_0 => hearth_quant::dot_tq1_0_q8_0_ptr,
+            GgmlDType::Q3K => hearth_quant::dot_q3_k_q8_0_ptr,
             GgmlDType::Q8_0 => hearth_quant::dot_q8_0_q8_0_ptr,
             other => {
                 return Err(format!(
@@ -1324,7 +1383,7 @@ impl Qwen35Core {
         if folded {
             let tmp = &mut rot[..x.len()];
             tmp.copy_from_slice(x);
-            hadamard_rotate(tmp, self.signs_for(x.len()), self.had_block_size);
+            self.hadamard_fold(tmp, x.len());
             hearth_quant::quantize_q8_0_into(tmp, q8);
         } else {
             hearth_quant::quantize_q8_0_into(x, q8);
@@ -1379,6 +1438,10 @@ impl Qwen35Core {
                 Some(hearth_quant::dot_q1_0g128_q8_0x2_ptr),
             ),
             GgmlDType::Q8_0 => (hearth_quant::dot_q8_0_q8_0_ptr, None),
+            GgmlDType::TQ1_0 => (
+                hearth_quant::dot_tq1_0_q8_0_ptr,
+                Some(hearth_quant::dot_tq1_0_q8_0x2_ptr),
+            ),
             other => {
                 return Err(format!(
                     "qwen35: unsupported weight dtype {} (needs a q8 dot kernel)",
@@ -1624,7 +1687,7 @@ impl Qwen35Core {
                 let mean_abs = |v: &[f32]| v.iter().map(|x| x.abs()).sum::<f32>() / v.len() as f32;
                 eprintln!("[q35chk] emb_raw mean={:.6}", mean_abs(&sc.hidden));
             }
-            hadamard_unrotate(&mut sc.hidden, self.signs_for(d), self.had_block_size);
+            self.hadamard_unfold(&mut sc.hidden, d);
             if std::env::var_os("HEARTH_Q35_DEBUG").is_some() && pos < 2 {
                 let mean_abs = |v: &[f32]| v.iter().map(|x| x.abs()).sum::<f32>() / v.len() as f32;
                 eprintln!("[q35chk] emb_inv mean={:.6}", mean_abs(&sc.hidden));
@@ -1723,7 +1786,7 @@ impl Qwen35Core {
             logits,
             &mut sc.tmp_f32,
             &mut sc.proj_q8,
-            true,
+            self.had_output,
         )?;
         if self.timers_on {
             sc.timers.head_us += t_stage.elapsed().as_micros();
@@ -1801,11 +1864,7 @@ impl Qwen35Core {
         if self.had_embed_inverse && self.had_block_size > 0 && !self.no_had() && !self.no_emb_inv()
         {
             for i in 0..PREFILL_CHUNK {
-                hadamard_unrotate(
-                    &mut sc.chunk_hidden[i * d..(i + 1) * d],
-                    self.signs_for(d),
-                    self.had_block_size,
-                );
+                self.hadamard_unfold(&mut sc.chunk_hidden[i * d..(i + 1) * d], d);
             }
         }
         if self.timers_on {
@@ -1983,7 +2042,7 @@ impl Qwen35Core {
             logits,
             &mut sc.tmp_f32,
             &mut sc.proj_q8,
-            true,
+            self.had_output,
         )?;
         if self.timers_on {
             sc.timers.head_us += t_stage.elapsed().as_micros();
@@ -2285,7 +2344,7 @@ impl Qwen35Core {
         } else {
             perm.copy_from_slice(src);
         }
-        hadamard_rotate(perm, self.signs_for(self.v_dim), self.had_block_size);
+        self.hadamard_fold(perm, self.v_dim);
         hearth_quant::quantize_q8_0_into(perm, q8);
     }
 

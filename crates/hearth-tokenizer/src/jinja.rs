@@ -1059,7 +1059,18 @@ impl TemplateParser {
                             nodes.push(self.parse_set(src)?);
                         }
                         "macro" => nodes.push(self.parse_macro(src)?),
-                        "endif" | "endfor" | "else" | "elif" | "endmacro" => {
+                        // HuggingFace's `{% generation %}` block marks the part of an
+                        // assistant turn that training masks. For inference it is a
+                        // no-op wrapper: its body renders exactly where it stands.
+                        "generation" => {
+                            self.pos += 1;
+                            let (body, end) = self.block(&["endgeneration"])?;
+                            if end.is_none() {
+                                return Err("missing `{% endgeneration %}`".to_string());
+                            }
+                            nodes.extend(body);
+                        }
+                        "endif" | "endfor" | "else" | "elif" | "endmacro" | "endgeneration" => {
                             return Err(format!("unexpected `{src}`"));
                         }
                         other => return Err(format!("unsupported template statement `{other}`")),

@@ -130,7 +130,7 @@ impl GgmlDType {
             Self::Q2_0G64 => 64,
             Self::PQ2_0 => 128,
             Self::PTQ1_0 => 128,
-            Self::TQ1_0 | Self::TQ2_0 => 32,
+            Self::TQ1_0 | Self::TQ2_0 => 256,
             Self::Q1_0 | Self::Q10G128 => 128,
         }
     }
@@ -167,8 +167,8 @@ impl GgmlDType {
             Self::IQ4XS => 290,
             Self::IQ4NL4x4 | Self::IQ4NL4x8 | Self::IQ4NL8x8 => 84,
             Self::Q4_0_4_4 | Self::Q4_0_4_8 | Self::Q4_0_8_8 => 18,
-            Self::TQ1_0 => 34,
-            Self::TQ2_0 => 34,
+            Self::TQ1_0 => 54,
+            Self::TQ2_0 => 66,
             Self::Q2_0 => 34,
             Self::Q2_0G64 => 18,
             Self::PQ2_0 => 34,

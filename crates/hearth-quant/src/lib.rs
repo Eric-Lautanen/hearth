@@ -11,6 +11,7 @@ pub mod q5_0;
 pub mod q5_1;
 pub mod q8_0;
 pub mod qk_quant;
+pub mod tq1_0;
 
 use hearth_gguf::GgmlDType;
 
@@ -270,6 +271,7 @@ pub fn dequantize(dtype: GgmlDType, data: &[u8], out: &mut [f32]) -> Result<(), 
         GgmlDType::Q1_0 | GgmlDType::Q10G128 => q1_0g128::dequantize(data, out),
         GgmlDType::Q2K => qk_quant::dequantize_q2_k(data, out),
         GgmlDType::Q3K => qk_quant::dequantize_q3_k(data, out),
+        GgmlDType::TQ1_0 => tq1_0::dequantize(data, out),
         GgmlDType::Q5K => qk_quant::dequantize_q5_k(data, out),
         GgmlDType::Q6K => qk_quant::dequantize_q6_k(data, out),
         GgmlDType::Q8_1 => {
@@ -414,6 +416,39 @@ pub fn dot_q1_0g128_q8_0(row: &[u8], act: &[u8], n: usize) -> f32 {
     q1_0g128::dot_q1_0g128_q8_0(row, act, n)
 }
 
+pub fn dot_tq1_0_f32(row: &[u8], vec: &[f32], n: usize) -> f32 {
+    tq1_0::dot_tq1_0_f32(row, vec, n)
+}
+
+pub fn dot_tq1_0_q8_0(row: &[u8], act: &[u8], n: usize) -> f32 {
+    tq1_0::dot_tq1_0_q8_0(row, act, n)
+}
+
+/// # Safety
+/// w_ptr valid for n/256*54 bytes, a_ptr valid for n/32*34 bytes.
+pub unsafe fn dot_tq1_0_q8_0_ptr(w_ptr: *const u8, a_ptr: *const u8, n: usize) -> f32 {
+    tq1_0::dot_tq1_0_q8_0_ptr(w_ptr, a_ptr, n)
+}
+
+/// Paired-token TQ1_0 dot: one weight row against two Q8_0 activation rows,
+/// bit-identical to two calls to [`dot_tq1_0_q8_0_ptr`].
+/// # Safety
+/// w_ptr valid for n/256*54 bytes, a0_ptr and a1_ptr each valid for n/32*34 bytes.
+pub unsafe fn dot_tq1_0_q8_0x2_ptr(
+    w_ptr: *const u8,
+    a0_ptr: *const u8,
+    a1_ptr: *const u8,
+    n: usize,
+) -> (f32, f32) {
+    tq1_0::dot_tq1_0_q8_0x2_ptr(w_ptr, a0_ptr, a1_ptr, n)
+}
+
+/// # Safety
+/// w_ptr valid for n/256*110 bytes, a_ptr valid for n/32*34 bytes.
+pub unsafe fn dot_q3_k_q8_0_ptr(w_ptr: *const u8, a_ptr: *const u8, n: usize) -> f32 {
+    qk_quant::dot_q3_k_q8_0_ptr(w_ptr, a_ptr, n)
+}
+
 /// # Safety
 /// w_ptr valid for n/32*6 bytes, a_ptr valid for n/32*34 bytes.
 pub unsafe fn dot_q1_0_q8_0_ptr(w_ptr: *const u8, a_ptr: *const u8, n: usize) -> f32 {
@@ -490,6 +525,7 @@ pub fn selected_kernel(dtype: GgmlDType) -> Option<&'static str> {
         GgmlDType::Q2_0 | GgmlDType::PQ2_0 => Some(q2_0::kernel_name()),
         GgmlDType::Q2_0G64 => Some(q2_0_g64::kernel_name()),
         GgmlDType::Q1_0 | GgmlDType::Q10G128 => Some(q1_0g128::kernel_name()),
+        GgmlDType::TQ1_0 => Some(tq1_0::kernel_name()),
         _ => None,
     }
 }
