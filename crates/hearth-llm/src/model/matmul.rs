@@ -666,6 +666,9 @@ impl LlamaModel {
                     n_cols: k,
                     dot_fn,
                     dot_fn2,
+                    // No dense format has a quad-token kernel; TQ1_0 is hybrid-only
+                    // and its quad kernel is wired in `qwen35.rs::mm_batched`.
+                    dot_fn4: None,
                 });
         } else {
             for s in 0..seq_len {

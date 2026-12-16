@@ -1,18 +1,25 @@
 # Hearth — next session
 
-> **Session 2026-12-02, in one paragraph.** Operator asked for `LoyalAI/loyal-6gb` to run in hearth:
-> a 6.16 GB `qwen35` 27B pack (64 layers + 1 MTP block, vocab 248320, 262K ctx) whose weights are
-> mostly `TQ1_0` (GGML id 34, 256-element / 54-byte ternary blocks) in a Hadamard-rotated basis
-> with `prism.hadamard.sign_mode = explicit-post` (fold `W·H·D`: WHT **then** signs; the old
-> `explicit` was signs then WHT), and an **unfolded** `output.weight` in `Q3_K`. Six fixes: GGUF
-> block geometry for `TQ1_0`/`TQ2_0` (256 elements, 54/66 bytes — was 32/34); a new
-> `hearth-quant/src/tq1_0.rs` (dequant, scalar + AVX2+F16C `q8_0` dot, paired prefill kernel, all
-> bit-identity tested); rewritten `Q2_K`/`Q3_K` dequant to the reference layouts plus
-> `dot_q3_k_q8_0_ptr`; `explicit-post` parsing and `hadamard_fold`/`hadamard_unfold` helpers plus a
-> `had_output` flag so the head matmul does not rotate an unfolded weight; `n_layers` now subtracts
-> `nextn_predict_layers` (65 → 64); and `{% generation %}` in `jinja.rs` so Loyal's template renders
-> natively. Result: "What is 2+2? Answer in one sentence." → "2+2 equals 4."; ~460–475 ms/token
-> decode, ~583 ms/token warm prefill paired. Detail: `docs/BUG_TRACKER.md`, newest entry first.
+> **Session 2026-12-16, in one paragraph.** Operator asked what could speed up Loyal 6GB and said to
+> implement it. First the box was not idle: an opencode agent chain kept respawning
+> `models\target\debug\model.exe`; killing the chain dropped Loyal's numbers to ~380 ms/token decode
+> and ~248 ms/token prefill on the quiet box — the 2026-12-02 figures (460–475 / 583) were a
+> loaded-machine snapshot. Three kernel changes landed: `tq1_0.rs` AVX2 kernels rewritten with fused
+> decode (no `[i16; 256]` buffer, `mulhi_epu16` trit extraction, one `vcvtph2ps` for the eight
+> sub-block scales, `qh` via a 4-byte replicate + lane multipliers); a new quad-token
+> `dot_tq1_0_q8_0x4_ptr`/`_avx4` (bit-identical to four singles) wired through `pool.rs`
+> (`DotFn4`, quad→pair→single in `batched_rows_chunk`) and `qwen35.rs::mm_batched` for
+> `PREFILL_CHUNK = 4`; and `dot_q3_k_q8_0_avx2` for the `Q3_K` head (tolerance-equal, not
+> bit-identical). `benchk` single-thread: `TQ1_0` 1.32 scalar → 2.53 avx2 → 3.55 x2 → 4.58 x4
+> token-equiv GB/s; `Q3_K` 2.23 → 2.95 GB/s. Paired binary A/B (x4 vs x2, 4 alternating pairs,
+> 63-token prompt): warm prefill 248.6 vs 293.5 ms/token (~15%), decode unchanged, greedy output
+> byte-identical ("2+2 equals 4."). Gates green, baseline guard clean on both listings.
+>
+> **Earlier (2026-12-02).** `LoyalAI/loyal-6gb` brought into hearth: `TQ1_0` block geometry
+> (256 elements, 54 bytes), `tq1_0.rs` (dequant, scalar/AVX2/paired dots), `Q2_K`/`Q3_K` dequant
+> rewrite + `dot_q3_k_q8_0_ptr`, `explicit-post` Hadamard sign mode, `nextn_predict_layers`
+> subtracted from `n_layers`, Jinja `{% generation %}`. Detail: `docs/BUG_TRACKER.md`, newest
+> entry first.
 
 ## Baseline to compare against (2026-12-01, this box, 50 tokens, temp 0, prompt-raw "Hello")
 
@@ -27,33 +34,33 @@
 
 Single runs, one model at a time, same binary pair (release build of the parent commit, then of the
 sweep). The box moves ±10–18% between sessions, so only a **paired** A/B from one binary is worth
-quoting. Loyal 6GB: decode ~460–475 ms/token (2.1–2.2 tok/s), prefill warm ~583 ms/token paired
-vs ~950 unpaired — one warm run, re-measure before optimizing against it. The hybrid packs
-(2B/4B/9B `PTQ1_0`/`PQ2_0`, both 27B series) were not re-run this session.
+quoting. Loyal 6GB, quiet box 2026-12-16: decode ~380 ms/token (2.6 tok/s), warm prefill
+~248 ms/token with the quad kernel vs ~293 ms/token with paired only (63-token prompt, temp 0,
+alternating release binaries from one tree). Decode stage split: gdn/attn ~35%, ffn ~58%
+(gate/up ~37%, down ~19%), head ~7%. Prefill split: gdn/attn ~37%, ffn ~53%, head ~9%. The hybrid
+packs (2B/4B/9B `PTQ1_0`/`PQ2_0`, both 27B series) were not re-run this session.
 
 ## Do these first
 
-1. **`TQ1_0` decode is the slow half of Loyal 6GB.** The AVX2 kernel decodes each 54-byte block into
-   `[i16; 256]` on the stack and then runs 8 sub-block `madd` dots — the trit decode is 5 trits per
-   `qs` byte, three `qs` lanes + one `qh` lane. Measure with `HEARTH_Q35_TIMERS=1` which stage owns
-   the ~460 ms/token before touching it; a fused decode-and-dot (no `[i16; 256]` store) is the
-   obvious candidate, and `dot_q3_k_q8_0_ptr` (the head, 248320×5120) is still scalar.
-2. **Re-baseline the README table (all packs, one at a time).** The dense rows above are from
-   2026-12-01; the hybrid rows still carry 2026-11-26 numbers (2B 25.3/25.1, 4B 12.0/11.2, 9B
-   6.7/6.3, 27B 2.17/1.98, 2.5-27B 2.16/1.94/2.15), and Loyal 6GB is not in the table at all. Put
-   the result in `README.md` and `docs/BENCHMARKS.md`.
+1. **The GDN scan is the biggest remaining prefill lever**, still per-token (`qwen35.rs`
+   `gdn_scan_heads`). A chunked scan (C = 64/128) changes numerics and needs an output-quality
+   check rather than bit-identity. `PREFILL_CHUNK = 4` chunks weight passes only.
+2. **Re-baseline the README table on a quiet box (all packs, one at a time).** The dense rows are
+   from 2026-12-01; the hybrid rows still carry 2026-11-26 numbers, and every number taken while
+   `model.exe` was respawning is suspect. Put the result in `README.md` and `docs/BENCHMARKS.md`.
 3. **A real sliding window for long chats.** Generation stops at the window; the next step is a
    window that actually slides. It needs position re-basing (RoPE) on both paths *and* a decision
    for the hybrid's gated-delta/conv state, which cannot be folded at all — design entry, not a
    patch.
-4. **The GDN scan is the biggest remaining prefill lever**, still per-token (`qwen35.rs`
-   `gdn_scan_heads`). A chunked scan (C = 64/128) changes numerics and needs an output-quality
-   check rather than bit-identity. `PREFILL_CHUNK = 4` chunks weight passes only.
-5. **Embedding cache.** `forward_pair` de-quants and inverse-WHTs each embedding row per token and
+4. **Embedding cache.** `forward_pair` de-quants and inverse-WHTs each embedding row per token and
    the result is position-independent; a bounded 256-row cache ≈ 5 MB is a self-contained prefill
    win. Probe the `embed` timer first.
-6. **Hybrid worker counts need a sweep at width 4.** The Q2_0/PQ2_0 "physical + physical/4" rule
+5. **Hybrid worker counts need a sweep at width 4.** The Q2_0/PQ2_0 "physical + physical/4" rule
    came from a width-2 measurement. Judge a count on its spread (`scripts/count-sweep.py`).
+6. **The quad-token kernel exists for `TQ1_0` only.** `PQ2_0`/`PTQ1_0`/`Q1_0_G128`/`Q2_0G64`
+   still pair (two passes per `PREFILL_CHUNK = 4`). A generic quad arm in those kernels is the same
+   shape as `dot_tq1_0_q8_0x4_ptr`; measure whether the dot part is large enough to pay before
+   writing it (`benchk` token-equivalent GB/s is the harness).
 7. **Tool calling is the next template gap.** The 2.5 template's `tools` branch parses but
    `TemplateContext` has no `tools` field and no fixture exercises it.
 8. **Refusal-or-load for foreign `qwen35` packs.** A ten-line pre-flight check (arch → required
@@ -89,6 +96,15 @@ vs ~950 unpaired — one warm run, re-measure before optimizing against it. The 
   table-driven Q2_0 form measured 35% slower here).
 - **Paired prefill.** `forward_pair` pairs every projection and runs the scans per token in order,
   which is why output is bit-identical; `HEARTH_Q35_NOPAIR=1` reverts.
+- **The TQ1_0 kernel shape.** Fused decode (no `[i16; 256]` buffer), `mulhi_epu16(t, 0x0300)` for
+  the trit extract, one `vcvtph2ps` per 8 sub-block scales, and a quad-token arm wired through
+  `pool::DotFn4` — measured 1.32 scalar → 2.53 avx2 → 3.55 x2 → 4.58 x4 token-equiv GB/s. The
+  single/paired/quad kernels are all bit-identical to scalar (tests pin it); `HEARTH_QUANT_SCALAR=1`
+  covers all three. Do not reintroduce a stack-buffer decode.
+- **`Q3_K` AVX2 is tolerance-equal, not bit-identical.** `dot_q3_k_q8_0_avx2` accumulates in vector
+  lanes and folds the 16 group scales up front; the scalar reference sums per group. Only the head
+  uses it, so logits move within 1e-5 relative — if bit-identity is ever required, that is the
+  trade to re-make (the bit-identical lane-sum version measured ~2.52 vs ~2.4–2.56 and was dropped).
 - **The Q1_0 ffn lever.** Post-hoc 1-bit destroys a converted model. Needs a 27B made 1-bit from
   source.
 - **The first token.** It is storage I/O on the first read of the weights; `HEARTH_PIN_WEIGHTS=1`
@@ -129,6 +145,11 @@ vs ~950 unpaired — one warm run, re-measure before optimizing against it. The 
 
 - **Re-baseline before believing a delta.** Absolute numbers on this box move 6–18% between
   sessions; a paired A/B from one binary is the only kind worth quoting.
+- **Check what else is running before timing.** A respawning `models\target\debug\model.exe` (an
+  opencode agent chain: `opencode-cli` → `opencode-pty` → powershell → `cargo run models/Cargo.toml
+  -- train`) contaminated the 2026-12-02 Loyal numbers by ~20–30% (decode 465 → 380 ms/token once
+  killed). Trace the parent chain (`Get-CimInstance Win32_Process`), kill the whole chain, and
+  verify nothing respawns before quoting a number.
 - **This box's noise is bigger than most of the wins.** Per-run spread reaches ±10%, more with a
   browser loading the machine. Two pairs cannot resolve a 1–3% effect — use four.
 - **`[generate] avg_cpu_overhead=Nus/token` is mislabelled** — it prints the whole step including

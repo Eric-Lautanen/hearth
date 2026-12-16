@@ -3,7 +3,8 @@
 //
 // Usage: benchk [model.gguf] [dtype] [block_prefix]
 //
-// dtype is one of ptq1_0 | pq2_0 | q2_0 | q1_0 | q1_0_g128 (default ptq1_0);
+// dtype is one of ptq1_0 | pq2_0 | q2_0 | q1_0 | q1_0_g128 | tq1_0 | q3_k
+// (default ptq1_0);
 // the model defaults to the 4B PTQ1_0 file and the prefix to `blk.0.`. Where a
 // format has more than one kernel implementation, every one is timed on
 // identical data so the dispatch heuristic can be checked against measurement.
@@ -18,6 +19,8 @@ fn parse_dtype(s: Option<String>) -> GgmlDType {
         Some("q2_0") | Some("Q2_0") => GgmlDType::Q2_0,
         Some("q1_0") | Some("Q1_0") => GgmlDType::Q1_0,
         Some("q1_0_g128") | Some("Q1_0_G128") => GgmlDType::Q10G128,
+        Some("tq1_0") | Some("TQ1_0") => GgmlDType::TQ1_0,
+        Some("q3_k") | Some("Q3_K") => GgmlDType::Q3K,
         _ => GgmlDType::PTQ1_0,
     }
 }
@@ -68,6 +71,8 @@ fn dispatched_fn(dtype: GgmlDType) -> DotFn {
     match dtype {
         GgmlDType::PTQ1_0 => hearth_quant::dot_ptq1_0_q8_0_ptr,
         GgmlDType::PQ2_0 | GgmlDType::Q2_0 => hearth_quant::dot_q2_0_q8_0_ptr,
+        GgmlDType::TQ1_0 => hearth_quant::dot_tq1_0_q8_0_ptr,
+        GgmlDType::Q3K => hearth_quant::dot_q3_k_q8_0_ptr,
         _ => hearth_quant::dot_q1_0g128_q8_0_ptr,
     }
 }
@@ -101,6 +106,18 @@ fn make_variants(dtype: GgmlDType) -> Vec<(&'static str, DotFn)> {
                     "vnni512x2",
                     hearth_quant::q2_0::dot_q2_0_q8_0_vnni_avx512_2sub,
                 ));
+            }
+        }
+        if dtype == GgmlDType::TQ1_0 {
+            v.push(("scalar", hearth_quant::tq1_0::dot_tq1_0_q8_0_ptr_scalar));
+            if have("avx2") {
+                v.push(("avx2", hearth_quant::tq1_0::dot_tq1_0_q8_0_avx2));
+            }
+        }
+        if dtype == GgmlDType::Q3K {
+            v.push(("scalar", hearth_quant::qk_quant::dot_q3_k_q8_0_ptr_scalar));
+            if have("avx2") {
+                v.push(("avx2", hearth_quant::qk_quant::dot_q3_k_q8_0_avx2));
             }
         }
         if matches!(dtype, GgmlDType::Q1_0 | GgmlDType::Q10G128)
@@ -198,6 +215,69 @@ fn main() {
                 label,
                 bytes as f64 / pass / 1e9
             );
+        }
+        // Multi-token TQ1_0 kernels: one weight pass serves 2 or 4 tokens. Reported
+        // as token-equivalent GB/s (bytes x tokens / time), which is the weight
+        // bandwidth a prefill pass sustains per prompt token.
+        if dtype == GgmlDType::TQ1_0 {
+            let stride = n_in.div_ceil(32) * 34;
+            let mut q4: Vec<u8> = Vec::with_capacity(4 * stride);
+            for k in 0..4usize {
+                let xk: Vec<f32> = (0..n_in)
+                    .map(|i| {
+                        let h = (i + 17 * k).wrapping_mul(2654435761usize) % 1000;
+                        (h as f32 / 500.0) - 1.0
+                    })
+                    .collect();
+                let mut q: Vec<u8> = Vec::new();
+                hearth_quant::quantize_q8_0(&xk, &mut q);
+                assert_eq!(q.len(), stride);
+                q4.extend_from_slice(&q);
+            }
+            let qp = q4.as_ptr();
+            let q1 = qp.wrapping_add(stride);
+            let q2 = qp.wrapping_add(2 * stride);
+            let q3 = qp.wrapping_add(3 * stride);
+            let run = |label: &str, tokens: usize, f: &mut dyn FnMut() -> f32| {
+                let mut acc = 0.0f32;
+                let warm = Instant::now();
+                while warm.elapsed().as_millis() < 300 {
+                    acc += f();
+                }
+                let mut pass = f64::MAX;
+                for _ in 0..2 {
+                    let t0 = Instant::now();
+                    acc += f();
+                    pass = pass.min(t0.elapsed().as_secs_f64());
+                }
+                std::hint::black_box(acc);
+                println!(
+                    "{:24} {:>8.2} {:>11} {:>10.2}",
+                    name.trim_start_matches(&prefix),
+                    bytes as f64 / 1e6,
+                    label,
+                    (bytes * tokens) as f64 / pass / 1e9
+                );
+            };
+            run("tq1_0 x2", 2, &mut || {
+                let mut acc = 0.0f32;
+                for r in 0..n_out {
+                    let row = unsafe { data.as_ptr().add(r * row_bytes) };
+                    let (a, b) = unsafe { hearth_quant::dot_tq1_0_q8_0x2_ptr(row, qp, q1, n_in) };
+                    acc += a + b;
+                }
+                acc
+            });
+            run("tq1_0 x4", 4, &mut || {
+                let mut acc = 0.0f32;
+                for r in 0..n_out {
+                    let row = unsafe { data.as_ptr().add(r * row_bytes) };
+                    let (a, b, c, d) =
+                        unsafe { hearth_quant::dot_tq1_0_q8_0x4_ptr(row, qp, q1, q2, q3, n_in) };
+                    acc += a + b + c + d;
+                }
+                acc
+            });
         }
         println!();
         bytes_total += bytes;

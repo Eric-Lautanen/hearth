@@ -10,11 +10,21 @@ HTTP API can still move between minor versions.
 ### Added
 
 - **Loyal 6GB (`LoyalAI/loyal-6gb`) support.** `TQ1_0` ternary blocks (256 elements, 54 bytes) are
-  now read, dequantized, and dotted with scalar, AVX2+F16C, and paired prefill kernels
+  now read, dequantized, and dotted with scalar, AVX2+F16C, and paired/quad-token prefill kernels
   (`hearth-quant/src/tq1_0.rs`), and dispatched from `qwen35`. `prism.hadamard.sign_mode =
   explicit-post` (WHT then signs) is parsed alongside `explicit`/`identity`, an unfolded
   `output.weight` is left unrotated, `nextn_predict_layers` MTP blocks are no longer counted as
   layers, and Jinja `{% generation %}` blocks render natively.
+
+### Changed
+
+- **Faster ternary kernels for Loyal 6GB.** The `TQ1_0` AVX2 kernel decodes each trit plane
+  straight into registers (no `[i16; 256]` stack buffer, `mulhi_epu16` trit extraction, one
+  `vcvtph2ps` for the eight sub-block scales), a quad-token kernel (`dot_tq1_0_q8_0x4_ptr`, wired
+  through the pool's new `dot_fn4`) decodes a weight block once per four-token prefill chunk, and
+  the `Q3_K` output head has an AVX2 kernel. Single-thread `benchk`: `TQ1_0` 2.15 → 2.53 GB/s
+  (quad 4.58 token-equivalent), `Q3_K` 2.23 → 2.95 GB/s; Loyal 6GB warm prefill ~293 → ~248
+  ms/token in a paired binary A/B.
 
 ### Fixed
 

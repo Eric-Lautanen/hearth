@@ -55,7 +55,7 @@ Those formats use the portable kernels; the SIMD work has gone into the ternary 
 
 18 packs on AMD Ryzen 7 8840HS (Zen 4, 8C/16T, DDR5), at `--temp 0 --max-tokens 50
 --prompt "Hello" --prompt-raw`, idle machine, one model at a time, a warm-up run then two
-measured runs each — the mean is shown (17 measured 2026-11-26, Loyal 6GB 2026-12-02).
+measured runs each — the mean is shown (17 measured 2026-11-26, Loyal 6GB 2026-12-16).
 Every model runs at its shipped worker count (dense models one worker per physical core,
 the `qwen35` hybrids by their own rule). Single runs on this box vary ±5-10%, and the widest
 cell in the sweep was 18% (the 2B `PTQ1_0` read 27.8 and 22.8 in the same session). Later
@@ -83,14 +83,14 @@ The spread is what `scripts/count-sweep.py` measures for you.
 | 27B³ | PTQ1_0 (1-bit)            | —       | 64     | **2.2** |
 | 27B³ | PQ2_0 (2-bit)             | —       | 64     | **1.9** |
 | 27B³ | Q2_0 (2-bit, 64-el)       | —       | 64     | **2.0** |
-| 27B⁴ | TQ1_0 (ternary, 256-el)   | 5120    | 64     | **2.1** |
+| 27B⁴ | TQ1_0 (ternary, 256-el)   | 5120    | 64     | **2.6** |
 
 ² = Ternary Bonsai 2 (`qwen35` hybrid). ³ = Ternary Bonsai 2.5, the agentic refresh of the
 same architecture: `PTQ1_0` matches the 2-series 27B to the rounding and `PQ2_0` is 2% under
 it. The 2.5 `Q2_0` pack is stock llama.cpp's `Q2_0` — 64 weights per 18-byte group, not the
 Prism fork's 128 per 34 — and runs its own kernel (`Q2_0_G64`), landing with `PQ2_0` at 2.0.
-⁴ = Loyal 6GB (`qwen35`, 64 trunk layers + 1 MTP block, not run): ~460–475 ms/token decode,
-warm paired prefill ~583 ms/token. On a 16 GB machine the 27B packs' weights do not stay
+⁴ = Loyal 6GB (`qwen35`, 64 trunk layers + 1 MTP block, not run): ~380 ms/token decode (2.6
+tok/s), warm quad-token prefill ~248 ms/token, on an idle box (2026-12-16). On a 16 GB machine the 27B packs' weights do not stay
 resident, so the first run after a cold read is much slower (1.1-1.5); the table quotes warm
 runs. The 27B runs at ~2 tok/s, so raise `--max-tokens` deliberately — the UI streams
 progress and reasoning live instead of buffering a reply. Raw data:
@@ -99,7 +99,7 @@ progress and reasoning live instead of buffering a reply. Raw data:
 ## Features
 
 - **Pure Rust, no C** — GGUF parser, BPE tokenizer, Jinja chat templates, sampler, quant kernels, KV cache, thread pool. No CMake, no `libllama`.
-- **Hand-tuned ternary kernels** — Q1_0/Q1_0_G128, Q2_0, Q2_0_G64, PTQ1_0, PQ2_0 and TQ1_0 dot products (AVX2 LUT + FMA, AVX-512 VNNI where it wins, paired-token prefill kernels), Q8_0 dots, SSE4.1 + scalar fallbacks.
+- **Hand-tuned ternary kernels** — Q1_0/Q1_0_G128, Q2_0, Q2_0_G64, PTQ1_0, PQ2_0 and TQ1_0 dot products (AVX2 LUT + FMA, AVX-512 VNNI where it wins, paired- and quad-token prefill kernels), Q8_0 dots, SSE4.1 + scalar fallbacks.
 - **Custom thread pool** — zero syscalls per dispatch, static L2-tiled partitioning, 5.93× scaling on 8 cores.
 - **Model-driven defaults** — each GGUF's `general.sampling.*` and `context_length` are honored; flags override per field.
 - **Web chat UI** — model dropdown, settings seeded from the model, live tok/s, collapsible `<think>` reasoning, **model downloader** (per-model progress, queued 1-by-1, resume), and closing the last tab shuts the server down.

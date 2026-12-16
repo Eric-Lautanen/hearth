@@ -248,6 +248,23 @@ pub fn dequantize_q3_k(data: &[u8], out: &mut [f32]) {
 /// # Safety
 /// w_ptr valid for n/256*110 bytes, a_ptr valid for n/32*34 bytes.
 pub unsafe fn dot_q3_k_q8_0_ptr(w_ptr: *const u8, a_ptr: *const u8, n: usize) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !crate::scalar_only() && q3_k_avx2_available() {
+            return dot_q3_k_q8_0_avx2(w_ptr, a_ptr, n);
+        }
+    }
+    dot_q3_k_q8_0_ptr_scalar(w_ptr, a_ptr, n)
+}
+
+/// Scalar reference for [`dot_q3_k_q8_0_ptr`]. Its integer products are exact in
+/// both paths; the float accumulation order differs (per-group scalar sums vs
+/// vector-lane sums), so the AVX2 kernel agrees with it to a tight tolerance,
+/// not bit-for-bit.
+///
+/// # Safety
+/// Same contract as [`dot_q3_k_q8_0_ptr`].
+pub unsafe fn dot_q3_k_q8_0_ptr_scalar(w_ptr: *const u8, a_ptr: *const u8, n: usize) -> f32 {
     const BLOCK_BYTES: usize = 110;
     let blocks = n / 256;
     let mut q = [0i16; 256];
@@ -273,6 +290,134 @@ pub unsafe fn dot_q3_k_q8_0_ptr(w_ptr: *const u8, a_ptr: *const u8, n: usize) ->
             block_sum += ((p0 as f32) * sc0 + (p1 as f32) * sc1) * a_scale;
         }
         sum += block_sum;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+static Q3_K_AVX2_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// Cached AVX2 + F16C probe (2 = unknown, 1 = yes, 0 = no).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn q3_k_avx2_available() -> bool {
+    use std::sync::atomic::Ordering;
+    let v = Q3_K_AVX2_STATE.load(Ordering::Relaxed);
+    if v < 2 {
+        return v == 1;
+    }
+    let ok =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c");
+    Q3_K_AVX2_STATE.store(if ok { 1 } else { 0 }, Ordering::Relaxed);
+    ok
+}
+
+/// AVX2 Q3_K x Q8_0 dot. Each 256-element block decodes to sixteen 16-lane
+/// groups (two per 32-element Q8_0 sub-block), and each group is a 16-lane
+/// `madd` accumulated in vector lanes; the block's sixteen scales and eight
+/// activation scales are folded into one 16-entry vector up front. The lane
+/// accumulation order differs from [`dot_q3_k_q8_0_ptr_scalar`] only in f32
+/// rounding, so the two agree within a tight relative tolerance.
+///
+/// # Safety
+/// Same contract as [`dot_q3_k_q8_0_ptr`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[target_feature(enable = "f16c")]
+pub unsafe fn dot_q3_k_q8_0_avx2(w_ptr: *const u8, a_ptr: *const u8, n: usize) -> f32 {
+    use std::arch::x86_64::*;
+    const BLOCK_BYTES: usize = 110;
+    let blocks = n / 256;
+    if blocks == 0 {
+        return 0.0;
+    }
+    let three = _mm256_set1_epi16(3);
+    let zero = _mm256_setzero_si256();
+    let four = _mm256_set1_epi16(4);
+    let bias = _mm256_set1_ps(32.0);
+    let mut sum = 0.0f32;
+    let mut lanes = [0.0f32; 8];
+
+    for b in 0..blocks {
+        let bo = b * BLOCK_BYTES;
+        let hm = _mm256_loadu_si256(w_ptr.add(bo) as *const __m256i);
+        let hm_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(hm));
+        let hm_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(hm, 1));
+        let d_all = crate::f16_bits_to_f32(u16::from_le_bytes([
+            *w_ptr.add(bo + 108),
+            *w_ptr.add(bo + 109),
+        ]));
+
+        // The sixteen group scales, already biased and multiplied by d_all and
+        // by their sub-block's activation scale: entry 2s is the low 16 elements
+        // of sub-block s, entry 2s+1 the high 16.
+        let scales = unpack_q3_k_scales(std::slice::from_raw_parts(w_ptr.add(96 + bo), 12));
+        let sc_raw = _mm_loadu_si128(scales.as_ptr() as *const __m128i);
+        let sc16 = _mm256_cvtepi8_epi16(sc_raw);
+        let d_vec = _mm256_set1_ps(d_all);
+        let sc_lo = _mm256_mul_ps(
+            _mm256_sub_ps(
+                _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(sc16))),
+                bias,
+            ),
+            d_vec,
+        );
+        let sc_hi = _mm256_mul_ps(
+            _mm256_sub_ps(
+                _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(sc16, 1))),
+                bias,
+            ),
+            d_vec,
+        );
+        let mut asc16 = [0u16; 8];
+        for (s, slot) in asc16.iter_mut().enumerate() {
+            let off = (b * 8 + s) * 34;
+            *slot = u16::from_le_bytes([*a_ptr.add(off), *a_ptr.add(off + 1)]);
+        }
+        let a_sc = _mm256_cvtph_ps(_mm_loadu_si128(asc16.as_ptr() as *const __m128i));
+        let a_lo = _mm256_unpacklo_ps(a_sc, a_sc);
+        let a_hi = _mm256_unpackhi_ps(a_sc, a_sc);
+        let pair_lo = _mm256_permute2f128_ps(a_lo, a_hi, 0x20);
+        let pair_hi = _mm256_permute2f128_ps(a_lo, a_hi, 0x31);
+        let mut scv = [0f32; 16];
+        _mm256_storeu_ps(scv.as_mut_ptr(), _mm256_mul_ps(sc_lo, pair_lo));
+        _mm256_storeu_ps(scv.as_mut_ptr().add(8), _mm256_mul_ps(sc_hi, pair_hi));
+        let scp = scv.as_ptr();
+
+        let mut acc = _mm256_setzero_ps();
+        for half in 0..2 {
+            let qs_raw = _mm256_loadu_si256(w_ptr.add(bo + 32 + half * 32) as *const __m256i);
+            let mut qs_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(qs_raw));
+            let mut qs_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(qs_raw, 1));
+            for j in 0..4 {
+                let m = _mm256_set1_epi16(1i16 << (half * 4 + j));
+                let q_lo = _mm256_sub_epi16(
+                    _mm256_and_si256(qs_lo, three),
+                    _mm256_and_si256(_mm256_cmpeq_epi16(_mm256_and_si256(hm_lo, m), zero), four),
+                );
+                let q_hi = _mm256_sub_epi16(
+                    _mm256_and_si256(qs_hi, three),
+                    _mm256_and_si256(_mm256_cmpeq_epi16(_mm256_and_si256(hm_hi, m), zero), four),
+                );
+                qs_lo = _mm256_srli_epi16(qs_lo, 2);
+                qs_hi = _mm256_srli_epi16(qs_hi, 2);
+
+                let s = half * 4 + j;
+                let a_off = (b * 8 + s) * 34;
+                let a_raw = _mm256_loadu_si256(a_ptr.add(a_off + 2) as *const __m256i);
+                let a_lo16 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(a_raw));
+                let a_hi16 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(a_raw, 1));
+
+                let p0 = _mm256_cvtepi32_ps(_mm256_madd_epi16(q_lo, a_lo16));
+                let p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(q_hi, a_hi16));
+                let sc0 = _mm256_broadcast_ss(&*scp.add(s * 2));
+                let sc1 = _mm256_broadcast_ss(&*scp.add(s * 2 + 1));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(p0, sc0));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(p1, sc1));
+            }
+        }
+        _mm256_storeu_ps(lanes.as_mut_ptr(), acc);
+        sum += lanes.iter().sum::<f32>();
     }
     sum
 }
@@ -364,6 +509,43 @@ mod tests {
         assert!(
             (got - reference).abs() <= reference.abs() * 1e-4 + 1e-3,
             "dot {got} vs reference {reference}"
+        );
+    }
+
+    /// The AVX2 Q3_K kernel agrees with the scalar reference to f32 rounding.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q3_k_avx2_matches_scalar() {
+        if !q3_k_avx2_available() {
+            return;
+        }
+        let scales: [u8; 16] = [
+            33, 34, 35, 36, 30, 31, 32, 37, 38, 40, 28, 29, 27, 26, 25, 41,
+        ];
+        let mut w = Vec::new();
+        for bi in 0..3u32 {
+            let block = build_q3_k_block(
+                0x1234_5678 ^ bi.wrapping_mul(2_654_435_761),
+                &scales,
+                0.03125 * (bi as f32 + 1.0),
+            );
+            w.extend_from_slice(&block);
+        }
+        let n = 768;
+        let mut s = 99u32;
+        let x: Vec<f32> = (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((s >> 8) as f32 / 8_388_608.0) - 1.0
+            })
+            .collect();
+        let mut q8 = Vec::new();
+        crate::quantize_q8_0(&x, &mut q8);
+        let vector = unsafe { dot_q3_k_q8_0_avx2(w.as_ptr(), q8.as_ptr(), n) };
+        let scalar = unsafe { dot_q3_k_q8_0_ptr_scalar(w.as_ptr(), q8.as_ptr(), n) };
+        assert!(
+            (vector - scalar).abs() <= scalar.abs() * 1e-5 + 1e-4,
+            "{vector} vs {scalar}"
         );
     }
 }

@@ -1392,8 +1392,8 @@ impl Qwen35Core {
 
     /// One weight pass over `seq_len` pre-quantized activation rows, laid out
     /// token-major with `stride` bytes each (`out[s * n_rows + row]`). The pool
-    /// picks the paired kernel when the format has one, so a row is expanded
-    /// once for two tokens instead of twice.
+    /// picks the quad kernel when the format has one, else the paired kernel, so
+    /// a row is expanded once for four tokens (or two) instead of once per token.
     fn mm_batched(
         &self,
         w: &W,
@@ -1420,27 +1420,36 @@ impl Qwen35Core {
                 out.len()
             ));
         }
-        let (dot, dot2): (crate::pool::DotFn, Option<crate::pool::DotFn2>) = match entry.dtype {
+        let (dot, dot2, dot4): (
+            crate::pool::DotFn,
+            Option<crate::pool::DotFn2>,
+            Option<crate::pool::DotFn4>,
+        ) = match entry.dtype {
             GgmlDType::PTQ1_0 => (
                 hearth_quant::dot_ptq1_0_q8_0_ptr,
                 Some(hearth_quant::dot_ptq1_0_q8_0x2_ptr),
+                None,
             ),
             GgmlDType::PQ2_0 | GgmlDType::Q2_0 => (
                 hearth_quant::dot_q2_0_q8_0_ptr,
                 Some(hearth_quant::dot_q2_0_q8_0x2_ptr),
+                None,
             ),
             GgmlDType::Q2_0G64 => (
                 hearth_quant::dot_q2_0_g64_q8_0_ptr,
                 Some(hearth_quant::dot_q2_0_g64_q8_0x2_ptr),
+                None,
             ),
             GgmlDType::Q1_0 | GgmlDType::Q10G128 => (
                 hearth_quant::dot_q1_0g128_q8_0_ptr,
                 Some(hearth_quant::dot_q1_0g128_q8_0x2_ptr),
+                None,
             ),
-            GgmlDType::Q8_0 => (hearth_quant::dot_q8_0_q8_0_ptr, None),
+            GgmlDType::Q8_0 => (hearth_quant::dot_q8_0_q8_0_ptr, None, None),
             GgmlDType::TQ1_0 => (
                 hearth_quant::dot_tq1_0_q8_0_ptr,
                 Some(hearth_quant::dot_tq1_0_q8_0x2_ptr),
+                Some(hearth_quant::dot_tq1_0_q8_0x4_ptr),
             ),
             other => {
                 return Err(format!(
@@ -1464,6 +1473,7 @@ impl Qwen35Core {
             n_cols,
             dot_fn: dot,
             dot_fn2: dot2,
+            dot_fn4: dot4,
         });
         Ok(())
     }

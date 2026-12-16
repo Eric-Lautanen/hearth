@@ -8,6 +8,10 @@ pub type DotFn = unsafe fn(*const u8, *const u8, usize) -> f32;
 /// Paired-token dot: one weight row against two activations, returning both results.
 /// Lets prefill expand each weight row once for two prompt tokens.
 pub type DotFn2 = unsafe fn(*const u8, *const u8, *const u8, usize) -> (f32, f32);
+/// Quad-token dot: one weight row against four activations, returning all four
+/// results. Lets a prefill chunk of four tokens expand each weight row once.
+pub type DotFn4 =
+    unsafe fn(*const u8, *const u8, *const u8, *const u8, *const u8, usize) -> (f32, f32, f32, f32);
 pub type ParForFn = unsafe fn(worker_id: usize, begin: usize, end: usize, ctx: usize);
 
 unsafe fn dummy_dot_fn(_w: *const u8, _a: *const u8, _n: usize) -> f32 {
@@ -25,6 +29,7 @@ pub struct WorkParams {
     pub n_cols: usize,
     pub dot_fn: DotFn,
     pub dot_fn2: Option<DotFn2>,
+    pub dot_fn4: Option<DotFn4>,
     pub tile_size: usize,
     pub is_quantize: bool,
     pub is_par_for: bool,
@@ -36,8 +41,8 @@ pub struct WorkParams {
 ///
 /// `out` is laid out token-major (`out[s * n + row]`). The weight rows are walked
 /// in L2-sized tiles with the token loop inside so a tile stays cached across the
-/// whole prompt; when a paired kernel is available each weight tile is expanded
-/// once for two tokens instead of once per token.
+/// whole prompt; when a quad or paired kernel is available each weight tile is
+/// expanded once for four (or two) tokens instead of once per token.
 unsafe fn batched_rows_chunk(wp: &WorkParams, begin: usize, end: usize) {
     if begin >= end {
         return;
@@ -48,6 +53,33 @@ unsafe fn batched_rows_chunk(wp: &WorkParams, begin: usize, end: usize) {
     while r < end {
         let tile_end = (r + wp.tile_size).min(end);
         let mut s = 0;
+        if let Some(f4) = wp.dot_fn4 {
+            while s + 3 < seq_len {
+                let a0 = (wp.a_ptr + s * wp.q8_stride) as *const u8;
+                let a1 = (wp.a_ptr + (s + 1) * wp.q8_stride) as *const u8;
+                let a2 = (wp.a_ptr + (s + 2) * wp.q8_stride) as *const u8;
+                let a3 = (wp.a_ptr + (s + 3) * wp.q8_stride) as *const u8;
+                let out0 = s * n;
+                let out1 = out0 + n;
+                let out2 = out1 + n;
+                let out3 = out2 + n;
+                for row in r..tile_end {
+                    let (v0, v1, v2, v3) = f4(
+                        (wp.w_base + row * wp.row_bytes) as *const u8,
+                        a0,
+                        a1,
+                        a2,
+                        a3,
+                        wp.n_cols,
+                    );
+                    *((wp.out_ptr + (row + out0) * 4) as *mut f32) = v0;
+                    *((wp.out_ptr + (row + out1) * 4) as *mut f32) = v1;
+                    *((wp.out_ptr + (row + out2) * 4) as *mut f32) = v2;
+                    *((wp.out_ptr + (row + out3) * 4) as *mut f32) = v3;
+                }
+                s += 4;
+            }
+        }
         if let Some(f2) = wp.dot_fn2 {
             while s + 1 < seq_len {
                 let a0 = (wp.a_ptr + s * wp.q8_stride) as *const u8;
@@ -296,6 +328,7 @@ pub struct BatchedDotRowsParams {
     pub n_cols: usize,
     pub dot_fn: DotFn,
     pub dot_fn2: Option<DotFn2>,
+    pub dot_fn4: Option<DotFn4>,
 }
 
 impl ThreadPool {
@@ -312,6 +345,7 @@ impl ThreadPool {
             n_cols: 0,
             dot_fn: dummy_dot_fn,
             dot_fn2: None,
+            dot_fn4: None,
             tile_size: usize::MAX,
             is_quantize: false,
             is_par_for: false,
@@ -477,6 +511,7 @@ impl ThreadPool {
                 n_cols: 0,
                 dot_fn: dummy_dot_fn,
                 dot_fn2: None,
+                dot_fn4: None,
                 tile_size: usize::MAX,
                 is_quantize: false,
                 is_par_for: true,
@@ -520,6 +555,7 @@ impl ThreadPool {
                 n_cols: dim,
                 dot_fn: dummy_dot_fn,
                 dot_fn2: None,
+                dot_fn4: None,
                 tile_size: usize::MAX,
                 is_quantize: true,
                 is_par_for: false,
@@ -578,6 +614,7 @@ impl ThreadPool {
                 n_cols,
                 dot_fn,
                 dot_fn2: None,
+                dot_fn4: None,
                 tile_size,
                 is_quantize: false,
                 is_par_for: false,
@@ -604,13 +641,14 @@ impl ThreadPool {
             n_cols,
             dot_fn,
             dot_fn2,
+            dot_fn4,
         } = p;
         if n == 0 || seq_len == 0 {
             return;
         }
         let tile_size = (1048576 / row_bytes).max(1);
-        // Pairing only pays off when a weight row is reused across tokens, so it is
-        // disabled for a single-token batch.
+        // Sharing a weight pass only pays off when a weight row is reused across
+        // tokens, so each kernel is disabled for batches too short to fill it.
         let wp = WorkParams {
             n,
             seq_len,
@@ -622,6 +660,7 @@ impl ThreadPool {
             n_cols,
             dot_fn,
             dot_fn2: if seq_len > 1 { dot_fn2 } else { None },
+            dot_fn4: if seq_len > 3 { dot_fn4 } else { None },
             tile_size,
             is_quantize: false,
             is_par_for: false,
@@ -708,5 +747,69 @@ mod tests {
         assert_eq!(hybrid_worker_count_for(16, 8, true), 10);
         assert_eq!(hybrid_worker_count_for(16, 8, false), 12);
         assert_eq!(hybrid_worker_count_for(8, 4, false), 8);
+    }
+
+    /// Probe kernels for the batched dispatch: the "weight row" is a one-byte row
+    /// id and each activation row is a one-byte token id; a dot returns
+    /// `row * 10 + token`, so a misplaced token or row is visible in the value.
+    unsafe fn probe_single(w: *const u8, a: *const u8, _n: usize) -> f32 {
+        f32::from(*w) * 10.0 + f32::from(*a)
+    }
+    unsafe fn probe_pair(w: *const u8, a0: *const u8, a1: *const u8, n: usize) -> (f32, f32) {
+        (probe_single(w, a0, n), probe_single(w, a1, n))
+    }
+    unsafe fn probe_quad(
+        w: *const u8,
+        a0: *const u8,
+        a1: *const u8,
+        a2: *const u8,
+        a3: *const u8,
+        n: usize,
+    ) -> (f32, f32, f32, f32) {
+        (
+            probe_single(w, a0, n),
+            probe_single(w, a1, n),
+            probe_single(w, a2, n),
+            probe_single(w, a3, n),
+        )
+    }
+
+    /// The batched pool dispatch must lay results out token-major
+    /// (`out[s * n + row]`) for a quad pass, a following pair pass, and a final
+    /// single-token pass — exercised through the real worker path (`n > 1`, two
+    /// workers) so the quad branch, the pair remainder and the single remainder
+    /// are all taken in one call.
+    #[test]
+    fn batched_dispatch_places_quad_pair_and_single_results() {
+        let rows: Vec<u8> = (0..5u8).collect();
+        let tokens: Vec<u8> = (0..7u8).collect(); // 4 (quad) + 2 (pair) + 1 (single)
+        let n = rows.len();
+        let seq_len = tokens.len();
+        let mut out = vec![-1.0f32; n * seq_len];
+        let pool = ThreadPool::new(2);
+        pool.par_dot_rows_batched(BatchedDotRowsParams {
+            n,
+            seq_len,
+            q8_stride: 1,
+            w_base: rows.as_ptr() as usize,
+            a_ptr: tokens.as_ptr() as usize,
+            out_ptr: out.as_mut_ptr() as usize,
+            row_bytes: 1,
+            n_cols: 1,
+            dot_fn: probe_single,
+            dot_fn2: Some(probe_pair),
+            dot_fn4: Some(probe_quad),
+        });
+        for s in 0..seq_len {
+            for r in 0..n {
+                let expect = r as f32 * 10.0 + s as f32;
+                assert_eq!(
+                    out[s * n + r],
+                    expect,
+                    "token {s} row {r} got {} expected {expect}",
+                    out[s * n + r]
+                );
+            }
+        }
     }
 }

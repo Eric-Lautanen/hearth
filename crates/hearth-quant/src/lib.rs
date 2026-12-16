@@ -443,6 +443,21 @@ pub unsafe fn dot_tq1_0_q8_0x2_ptr(
     tq1_0::dot_tq1_0_q8_0x2_ptr(w_ptr, a0_ptr, a1_ptr, n)
 }
 
+/// Quad-token TQ1_0 dot: one weight row against four Q8_0 activation rows,
+/// bit-identical to four calls to [`dot_tq1_0_q8_0_ptr`].
+/// # Safety
+/// w_ptr valid for n/256*54 bytes, each `aN_ptr` valid for n/32*34 bytes.
+pub unsafe fn dot_tq1_0_q8_0x4_ptr(
+    w_ptr: *const u8,
+    a0_ptr: *const u8,
+    a1_ptr: *const u8,
+    a2_ptr: *const u8,
+    a3_ptr: *const u8,
+    n: usize,
+) -> (f32, f32, f32, f32) {
+    tq1_0::dot_tq1_0_q8_0x4_ptr(w_ptr, a0_ptr, a1_ptr, a2_ptr, a3_ptr, n)
+}
+
 /// # Safety
 /// w_ptr valid for n/256*110 bytes, a_ptr valid for n/32*34 bytes.
 pub unsafe fn dot_q3_k_q8_0_ptr(w_ptr: *const u8, a_ptr: *const u8, n: usize) -> f32 {

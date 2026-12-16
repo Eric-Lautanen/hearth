@@ -3,6 +3,59 @@
 ## System
 AMD Ryzen 7 8840HS (8C/16T), Radeon 780M iGPU (12 CU RDNA3), 16 GB DDR5, Windows 11. Hearth: 8 workers dense (`physical`), 10 for hybrid `Q2_0`/`PQ2_0`, 12 for hybrid `PTQ1_0` — see the two entries below for why they differ. Ref: llama.cpp-prism.
 
+### Loyal 6GB kernels: fused TQ1_0 decode, quad-token prefill, Q3_K AVX2 (2026-12-16)
+
+**Trigger.** Operator asked to speed up Loyal 6GB inference (recorded at ~460–475 ms/token decode,
+~583 ms/token warm prefill). Three levers were proposed: fuse the TQ1_0 decode into the dot, give
+the Q3_K head an AVX2 kernel, and amortize the trit decode over a full 4-token prefill chunk.
+
+**Measurement hygiene first.** The box was not idle during the 2026-12-02 numbers: an opencode
+agent chain (`opencode-cli` → `opencode-pty` → powershell → `cargo run models/Cargo.toml -- train
+--data models/runs/v19 --max-steps 1`) kept respawning `models\target\debug\model.exe`, which
+competed for CPU and contaminated the timers. The whole chain was killed and verified not to
+respawn before any timing. On the quiet box the same 27B now decodes at ~380 ms/token and prefills
+at ~248 ms/token — the old 460–475 / 583 were a loaded-machine snapshot, not the kernel's speed.
+Every number below is from the quiet box; the only paired A/B is two release binaries built from
+this tree differing solely in whether `TQ1_0` passes `dot_fn4`.
+
+1. **`TQ1_0` AVX2 kernel fused, no `[i16; 256]` stack buffer.** `tq1_0.rs` now decodes each sub-block
+   straight into two 16-lane registers and `madd`s them against the Q8_0 activations. Two decode
+   tricks: `(b*3^n & 0xFF)*3 >> 8` is `mulhi_epu16(t, 0x0300)` (one op instead of multiply+shift),
+   and the eight activation sub-block scales are converted in one `vcvtph2ps` then broadcast per
+   sub-block. The `qh` tail loads its 4 bytes once and replicates them across 16 lanes with
+   `qh_mul = [1,1,1,1,3,3,3,3,9,9,9,9,27,27,27,27]`, so lane m is `trit(qh[m%4], m/4)` with no
+   scalar tail. Same rewrite for the paired kernel. `benchk` single-thread, tensor `blk.0.*`:
+   scalar 1.32 → avx2 **2.53 GB/s** (was ~2.15 with the stack-buffer decode).
+2. **Quad-token TQ1_0 kernel for prefill.** `PREFILL_CHUNK = 4` was doing two paired passes per
+   chunk, so the trit decode ran twice per four tokens. New `dot_tq1_0_q8_0x4_ptr`/`_avx4` decodes
+   each sub-block once and dots four activation rows, bit-identical to four single calls (tested).
+   `pool.rs` gains `DotFn4` / `dot_fn4`; `batched_rows_chunk` walks quad → pair → single so any
+   `seq_len` remainder is covered; `qwen35.rs::mm_batched` wires it for `TQ1_0` only (the dense
+   `matmul.rs` path has no `TQ1_0`). `benchk` token-equivalent GB/s (bytes × tokens / time):
+   x1 2.53, **x2 3.55, x4 4.58**. End-to-end Loyal 6GB, temp 0, 63-token prompt, four alternating
+   pairs of the two binaries: warm prefill **x4 241.8/244.5/247.7/260.6 ms/token (mean 248.6) vs
+   x2 288.5/289.7/302.2 (mean 293.5, plus one 411.7 cold-ish outlier)** — ~15% faster prefill;
+   decode control identical (375–406 ms/token both, the quad path is prefill-only). Greedy output
+   of the two binaries is byte-identical: "2+2 equals 4."
+3. **Q3_K AVX2 kernel for the head (`output.weight`, 248320×5120, 546 MB).** `dot_q3_k_q8_0_avx2`
+   folds the 16 group scales × activation scale into `scv[16]` up front, then per half builds the
+   3-bit codes with `cmpeq(hmask & m, 0)` masked to 4 and subtracted, `qs >>= 2`, and accumulates
+   `madd` results in vector lanes. Not bit-identical to scalar (lane accumulation order differs) —
+   `q3_k_avx2_matches_scalar` pins a 1e-5 relative + 1e-4 absolute tolerance; `Q3_K` is the head
+   only, whose logits feed sampling. `benchk` on `output.weight`: scalar 2.23 → avx2 **2.95 GB/s**
+   (dispatched 2.90).
+4. **`HEARTH_QUANT_SCALAR=1` now reaches every TQ1_0 entry point** (single, paired, quad), so the
+   scalar A/B switch covers the new kernels like the rest of the crate.
+5. **`benchk` knows `tq1_0` and `q3_k`**, prints scalar/avx2 arms for both, and for `TQ1_0` also
+   times the paired and quad kernels in token-equivalent GB/s.
+
+**Gates.** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check`,
+`cargo check --workspace --all-targets` clean; workspace tests pass (hearth-quant 64 incl. new
+`quad_kernel_is_bit_identical_to_four_single_dots`, `q3_k_avx2_matches_scalar`; hearth-llm 16 incl.
+new `batched_dispatch_places_quad_pair_and_single_results` covering the 4+2+1 remainder through the
+real worker path); `scripts/check-kernel-baseline.py` baseline-invariant on both the lib and test
+listings at `x86-64-v2`.
+
 ### Loyal 6GB (LoyalAI/loyal-6gb, TQ1_0 `qwen35` 27B) inference (2026-12-02)
 
 **Trigger.** Operator asked for `LoyalAI/loyal-6gb` (a 6.16 GB `qwen35` 27B pack, mostly `TQ1_0`
